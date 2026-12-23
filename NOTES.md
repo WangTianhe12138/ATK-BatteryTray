@@ -1,0 +1,535 @@
+# ATK 2.4G 接收器电量托盘 —— 进度与协议笔记
+
+> 本文件是本项目的**唯一权威进度记录**。续做时先读这里，再看 `src/`。
+> 最后更新：2026-11-20
+
+## 1. 目标
+
+给用户的 **ATK F1 Pro**（2.4G 无线鼠标）做一个系统托盘程序，实时显示电池电量。
+不依赖官方 ATK HUB 客户端（该客户端在本机只有残留配置，程序目录已被卸载）。
+
+## 2. 当前状态
+
+| 项 | 状态 |
+|---|---|
+| HID 协议逆向（Compx 命令通道） | ✅ 完成 |
+| 电量读取（实测 40%→100%，电压 3796~4193mV 实时波动） | ✅ 完成 |
+| 托盘图标（按电量变色绿/橙/红，充电时加闪电，深浅任务栏都清晰） | ✅ 完成 |
+| 右键菜单（刷新/设置/开机自启/日志/关于/退出） | ✅ 完成 |
+| 低电量提醒（Windows 11 原生 toast 横幅） | ✅ 完成（见 4.8；经典气泡在本机被系统静默丢弃） |
+| 开机自启（**含自愈**，见 4.4） | ✅ 完成 |
+| 单实例（已实测第二个实例立即退出） | ✅ 完成 |
+| 设备断开后自动重连（按设备签名变化判断） | ✅ 完成 |
+| 型号自动识别 | ✅ 完成（cid/mid 2,36 → "ATK F1 PRO"，内置 176 条型号表） |
+| 鼠标休眠误报"离线" | ✅ 修复（最近有效电量兜底 + 推送缓存） |
+| 设备主动推送（cmd4 电量 / cmd3 在线 / cmd10 状态） | ✅ 全部接入，零刷屏 |
+| 过期推送数据不再当实时值显示 | ✅ 修复（"数据来自 N 分钟前"） |
+| 双通道支持（0xFF04 鼠标本体 / 0xFF02 接收器） | ✅ 已实现，插线自动切换 |
+| 充电标志位定位 | ⚠️ **原判据 `frame[6]` 已被实测证伪**（充电全程恒为 0），改用 USB 层"供电已接入"判定，见 4.1.5 |
+| 充电闪电图标 | ✅ 已实现（有线枚举 / 描述符失败节点 + 2 秒快速监视器） |
+| 接收器热插拔自动刷新 | ✅ 已实现并实测（拔出→插回→恢复读数 10 秒，见 4.6） |
+| 发布包 `ATKBatteryTray-1.1.0.zip` | ✅ 单文件版（已补版本信息，exe 属性面板显示 1.1.0） |
+| **源码目录被误删后从会话快照还原** | ✅ 完成（见 4.5） |
+
+编译产物：`F:\workspace\atk-tray\build\AtkBatteryTray.exe`（约 63 KB，单文件，仅依赖 .NET Framework 4.x）
+用户实际部署位置：`F:\Ready_Software\ATKBatteryTray-1.0\AtkBatteryTray.exe`（目录名沿用旧版本号）
+发布包：`F:\workspace\atk-tray\ATKBatteryTray-1.1.0.zip`（单 exe，33132 字节）
+
+## 3. 逆向出的协议（关键，别再重复踩坑）
+
+### 3.1 设备识别
+
+- USB 复合设备 `VID_373B`。
+- 接收器：PID 4122 (0x101A)，产品串 **"ATK Mouse 1K Dongle"**，厂商 "Compx use 1K Dongle"。
+- 鼠标本体：PID 4116 (0x1014)，对应型号 "ATK F1 PRO"，有线直连时独立枚举。
+
+| 通道 | usagePage/usage | PID | 含义 |
+|---|---|---|---|
+| 接收器 | `0xFF02` / `0x0002` | 4122 | 2.4G 无线，in=out=17 |
+| 鼠标本体 | `0xFF04` / `0x0002` | 4116 | 有线直连，in=out=17 |
+
+### 3.2 帧格式（17 字节 = 1 字节 ReportID + 16 字节 Compx 帧）
+
+```
+[0]      ReportID = 8      (固定)
+[1..16]  Compx 帧:
+   [0]      命令号 cmd
+   [1]      命令状态 (0 = 成功)
+   [2..3]   地址 (eeprom address)
+   [4]      有效数据长度 dataValidLen
+   [5..14]  数据区
+   [15]     校验和
+```
+
+**校验和**：`checksum = 85 - ((8 + sum(frame[0..14])) & 255)`（常量 8 即 ReportID）
+
+### 3.3 已验证的命令
+
+| cmd | 名称 | 数据区解析 | 实测结果 |
+|---|---|---|---|
+| 3 | GetWirelessMouseOnline | `[5]`=在线状态, `[6..8]`=RF id | status=1, RF=c5bb53 |
+| **4** | **GetBatteryLevel** | `[5]`=电量%, `[6]`=充电态, `[7..8]`=电压(大端 mV) | 40%→100%, 充电=0, 3804~4193mV |
+| 10 | ReportMouseStatus | 状态位掩码 | `0a 01 00 00 …`（设备自发上报） |
+| 16 | GetMouseCIDMID | `[5]`=cid, `[6]`=mid | cid=2, mid=36 |
+| 18 | GetMouseVersion | `[5..6]`=版本 | 2.17 |
+
+D（Compx）命令空间全量枚举见 4.1.1 —— **里面没有独立的充电命令**。
+
+### 3.4 型号识别
+
+`GetMouseCIDMID`(cmd 16) → `cid,mid` → 查内置表（`src\AtkModels.cs`，176 条，
+从 ATK HUB 前端 `useRemoteConfig-*.js` 的 Compx 过滤器表提取）。
+本机 `2,36` → **ATK F1 PRO**。
+
+### 3.5 协议来源
+
+官方 ATK HUB v3 网页版前端（`https://hub.atk.pro/`），JS 已下载到本地 `~/atk_reverse/`（42 个文件）。
+关键文件：`useRemoteConfig-DYQXy-Fo.js`（Compx 基类 `z`、命令枚举 `D`、型号过滤表、`Bi` 类）。
+> 厂商前端 JS 属其版权资产，**未包含在本仓库内**，需要时请自行从官网获取。
+
+## 4. 关键结论与踩坑
+
+### 4.1 充电标志位：源码指向 `frame[6]`，但 11/20 实测**证伪**（详见 4.1.5）
+
+官方前端里**同一件事有三条独立代码路径**，都指向 Compx `cmd 4` 回帧的 `frame[6]`：
+
+```js
+// 1) Compx 解析类 Bi（D.GetBatteryLevel）
+Bi = class ho extends z {
+  get batteryLevel(){ return this.raw.getUint8(this.baseOffset) }       // frame[5]
+  get batteryCharge(){ return this.raw.getUint8(this.baseOffset+1) }   // frame[6]
+  get batteryVoltage(){ return this.raw.getUint16(this.baseOffset+2) } // frame[7..8]
+}
+// 2) 通用工厂
+static createBattery(e){ const t = Bi.get().setRaw(e);
+  return { power: t.batteryLevel, battery: t.batteryCharge } }
+// 3) 设备信息聚合
+t.battery = { battery: a.batteryCharge, power: i ? 0 : a.batteryLevel }
+```
+
+`Bs = { discharging: 0, charging: 1 }` 与 `batteryCharge` 取值域一致。
+
+**D（Compx）命令空间没有独立充电命令**（全量：1..25、29、90/91），
+所以 `frame[6]` 是 Compx 通道上唯一的充电信息来源。
+另一套 `N`（鼠标命令空间，63 字节 `H` 帧的另一层传输）里有
+`GetBatteryChargingStatus=15` / `GetChargeRemainingTime=174` / `GetPowerStatusEx=173`，
+但 Compx 通道发不了，暂不实现。
+
+> ⚠️ 源码推断**不等于**设备行为。2026-11-20 实测发现 `frame[6]` 在整个充电过程中恒为 0，
+> 这条判据已经**作废**，当前实现改用"USB 供电已接入"判定充电。见 4.1.5。
+
+### 4.1.1 充电实测记录
+
+| 时刻 | 状态 | 电量帧 | 解读 |
+|---|---|---|---|
+| 11/19 15:43 | 未充电 | `04 00 00 00 02 28 00 0e d8 …` | 40%，充电位 0，3804mV |
+| 11/19 15:46 | 插上 USB-C | — | Windows 报"设备描述符读取失败"（数据链路不通，供电正常） |
+| 11/19 16:31 | 充电约 45 分钟后 | `04 00 00 00 02 64 00 10 5d …` | **100%**，充电位 0，4189mV |
+
+1. **充电真实生效**：40% → 100%，3804mV → 4189mV。
+2. 当时的解释是"每次采样窗口电池都已充满，所以 `frame[6]` 始终是 0"——
+   **这个解释在 11/20 被推翻**，见 4.1.5。
+
+### 4.1.2 PnP 时间戳还原的完整时间线
+
+```
+USB\VID_0000&PID_0002\5&325AA73B&0&3   arrive=11/19 15:46:41  remove=11/19 16:31:39  ← 充电线
+USB\VID_373B&PID_101A\5&325AA73B&0&3  arrive=11/19 16:35:01                       ← 接收器(后插)
+USB\VID_373B&PID_1014\5&325AA73B&0&3  arrive=11/10 17:46:23  remove=11/10 17:46:26  ← 同一口,11/10 成功枚举
+USB\VID_373B&PID_1014\6&10A6B2D1&0&2  arrive=11/10 20:06:13  remove=11/10 21:17:00  ← 有线模式稳定 71 分钟
+```
+
+- 充电线占用 **15:46:41 → 16:31:39（45 分钟）** 与电量 40%→100% 的窗口**完全吻合**。
+- 用户最初的抱怨"插上充电线后托盘图标一点没变"的真正原因：
+  那 45 分钟里**接收器被拔掉了**（充电线占了同一个口），鼠标又切到有线模式，
+  **两头都没有数据源** —— 不是程序不响应。
+
+### 4.1.3 对照实验：插着充电线时接收器还能不能读到电量？（11/19 17:21 实测 → 能）
+
+保持 2.4G 接收器在线、同时把鼠标 USB-C 插上：
+
+```
+[17:21:47] 电量帧=04 00 00 00 02 64 00 10 4c … -> 100%  充电位[6]=0  4172mV
+[17:22:33] 鼠标在线: status=1 RF=c5bb53
+```
+
+→ **鼠标插着 USB-C 时 2.4G 链路照常工作**，电量帧持续到达。
+   （当时"充电标志完全可以从 2.4G 读到"的结论**不成立**——`frame[6]` 恒为 0，见 4.1.5。）
+
+### 4.1.4 鼠标休眠周期（不是掉线，别误判）
+
+接收器侧在线状态**每 20~30 秒在 1/0 之间跳**，每次"上线"紧跟一帧电量推送。
+这是省电休眠周期（唤醒推一帧 → 再睡），**不是设备掉线也不是模式切换**。
+设备主动推 `cmd3`(在线状态) 与 `cmd10`(鼠标状态) —— 两者都已接入托盘：
+电量推送驱动图标即时刷新，在线推送驱动"离线/在线"文案即时切换。
+
+### 4.1.5 `frame[6]` 判据被实测证伪 → 改用"USB 供电已接入"（2026-11-20）
+
+**证伪实验**：鼠标插着 USB-C（charge-only 线）、接收器在线，连续采样 4 分钟：
+
+```
+[14:28:09] 95%   充电位[6]=0  4084mV
+[14:32:20] 100%  充电位[6]=0  4164mV     ← 4 分钟涨 5%(≈1.25%/min)，充电确实生效
+```
+
+**结论：`frame[6]` 在整个充电过程中恒为 0，不是充电标志。**
+"满电才不上报"这个解释被推翻——这次是 95%→100% 的**上升**过程，位还是 0。
+（源码里的 `batteryCharge` 大概率指的是别的语义，或需要另一套 N 协议命令才拿得到。）
+
+**新判据（USB 层，与 2.4G 数据链路无关）**：
+
+| 场景 | 判据 | 判定方式 |
+|---|---|---|
+| 带数据线芯的 USB-C 线 | 鼠标以有线模式枚举 `USB\VID_373B&PID_1014\*` | `CM_Locate_DevNode` 在线 |
+| charge-only 线（只有电源） | Windows 生成失败节点 `USB\VID_0000&PID_0002\*` | `CM_Locate_DevNode` 在线 |
+
+**"在线"判定必须用 `CM_Locate_DevNode`（坑）**：
+
+- `CM_Locate_DevNode(devInst, devId, 0)` 返回 `0` = 在线；`0x0D`(`CR_NO_SUCH_DEVNODE`) = 幽灵节点。
+- **Status=Error（ProblemCode 43）的设备依然返回 0** —— 也就是说 charge-only 线留下的
+  `VID_0000&PID_0002` 失败节点能被正确判成"在线"。
+- `SetupDiGetClassDevs(DIGCF_PRESENT)` 在这台机器上不可靠（会把幽灵节点也列出来/把在线的漏掉），
+  必须配合注册表实例列表 + `CM_Locate_DevNode` 交叉判断。
+- 核对 `Get-PnpDevice -PresentOnly` 与 `CM_Locate_DevNode` 结果一致时可确认判定正确。
+
+**代码落点**：
+
+- `AtkDongle.IsUsbDevicePresent(vidPid)` —— 通用在线判定
+- `AtkDongle.IsWiredMousePresent()` —— `VID_373B&PID_1014`
+- `AtkDongle.IsUsbEnumerationFailedPresent()` —— `VID_0000&PID_0002`
+- `AtkDongle.GetUsbFailedNodeInfo()` / `GetAtkDeviceLocations()` —— 日志诊断
+- `Program.PollResult.UsbFailed`、`Apply()` 里 `chargingByUsb = res.UsbFailed && battery.Ok`
+- `Program.CheckUsbCharge()` —— 2 秒快速监视器，插线/拔线立刻刷新（不依赖轮询间隔）；
+  同时监视 **2.4G 接收器是否插上**（`AtkDongle.IsReceiverPresent()`），
+  避免用户把轮询间隔设成 600s 时插回接收器要等 10 分钟才恢复读数。
+
+**两条接入路径**：
+
+- 接收器在线：`ATK F1 PRO · 95% · 充电中 · USB-C 供电已接入`
+- 接收器被拔掉（充电线占了同一个 USB 口）：`疑似 USB-C 充电中`（无 ATK 侧证据，只能标疑似）
+
+**局限（如实记录）**：
+
+1. `VID_0000&PID_0002` **不是 ATK 专属**——任何读不到描述符的 USB 设备都会产生。
+   程序要求同时"鼠标在 2.4G 上有响应"（`battery.Ok`）才判充电，
+   但"拔了接收器 + 插了别的坏设备"这种组合仍会误报（此时文案是"疑似"）。
+2. 官方正解 `GetBatteryChargingStatus`（N 协议，63 字节 `H` 帧）**尚未打通**：
+   已知它与 Compx 共用 HID 通道（`transferForResult` → `transferForResultAsync(e.toUint8Array(), 8)`，
+   ReportID=8，回帧前 2 字节是 requestCode；H 帧字段
+   `[0]checkSum [1]cmdCode [2]paramLen [3]cmdSn [4]target [5]commandId [6]cmdLen [7..]data`，
+   `H.SIZE=63 baseOffset=7`），但 63 字节塞不进 17 字节输出报告，传输细节待挖。
+
+**11/20 15:00 部署后实测**（鼠标插 charge-only 线、接收器未插）：
+
+```
+[14:56:24] 程序启动, 轮询间隔 600s
+[14:56:24] USB 供电节点: 已检测到(疑似接上 USB 充电) USB\VID_0000&PID_0002\5&325aa73b&0&3
+[14:56:24] 充电状态变化: 未充电 -> 充电中（USB 供电已接入，未接 2.4G 接收器）
+```
+
+
+```
+USB\VID_0000&PID_0002\5&325AA73B&0&3
+  FriendlyName : Unknown USB Device (Device Descriptor Request Failed)
+  ProblemCode  : 43 (CM_PROB_FAILED_POST_START)
+  HardwareIds  : {USB\DEVICE_DESCRIPTOR_FAILURE}
+  Parent       : USB\ROOT_HUB30\4&2A9AC4FC&0&0   (笔记本自带 Type-C 根端口)
+  LocationPaths: ACPI(_SB_)#ACPI(PC00)#ACPI(XHCI)#ACPI(RHUB)#ACPI(HS03)
+```
+
+供电正常但 **D+/D- 没接通**（charge-only 线/口）→ 没有 HID 指针集合 → 鼠标控制不了指针。
+同一 USB 口一次只能接一个设备，拔接收器换充电线会让电脑与鼠标彻底断链。
+
+**反证**：同一只鼠标 11/10 曾以有线模式完整枚举（含 0xFF04 COL07 通道）并稳定运行 71 分钟
+→ 硬件与驱动都没问题，**变量是"线"**。
+
+### 4.3 踩过的坑（重要）
+
+1. **SetupAPI 枚举 HID 接口在这台机器上失败**：`SetupDiEnumDeviceInterfaces` 返回 1784。
+   绕行：读注册表 `HKLM\SYSTEM\CurrentControlSet\Enum\HID\VID_373B&PID_xxxx` 取实例 ID，
+   拼成 `\\?\hid#vid_373b&pid_101a&mi_01&col05#7&1dc92af3&0&0004#{4d1e55b2-f16f-11cf-88cb-001111000030}`。
+   代码里两套都实现，SetupAPI 失败自动回退注册表。
+2. **overlapped I/O 取消后立刻释放 OVERLAPPED 会崩**（0xC0000005）。
+   改用独立句柄 + 后台阻塞读线程。
+3. **csc.exe 默认按系统 ANSI(GBK) 读源码**，中文会乱码。编译必须加 `/codepage:65001`，
+   且源码不要经过 PowerShell 的 `Get-Content/Set-Content` 往返。
+4. `SynchronizationContext.Current` 在 `Application.Run()` 之前为 null →
+   改用 UI 定时器 + `Interlocked.Exchange`。
+5. **C# 静态字段按声明顺序初始化**：`AtkModels` 里 `Map = Build()` 必须写在 `Table` 之后。
+6. **本机删除文件受限**：`mavis-trash` 在 F 盘报 reparse point 拒绝删除，`rm --` 要 targets-only 标记。
+   改 ZIP 内容用 `ZipArchiveMode::Update` 就地改条目，冗余文件用 `Move-Item` 挪走。
+7. **鼠标休眠时接收器不回 GetBatteryLevel**（要先经 2.4G 唤醒鼠标），超时须给足并重试；
+   托盘要区分"接收器不存在"与"鼠标离线"，用最近有效电量兜底。
+8. **设备会主动推送 cmd4 / cmd3 / cmd10 三种帧**，最初都被当"未匹配回帧"刷屏。
+   现已全部接入：cmd4 驱动电量图标、cmd3 驱动在线文案、cmd10 只在内容变化时记一条。
+9. 推送帧不能直接满足查询应答（会拿到旧帧），需要 `_pushCounter/_pushSeq` 区分；
+   取推送基准必须在**写帧之前**；推送帧不能被查询消耗（否则下次空等 2.9s），要留缓存。
+10. **推送缓存会过期**：`BatteryInfo` 必须带 `Timestamp`，托盘在超过 2 分钟时标注"数据来自 N 分钟前"，
+    否则旧值会被当实时值显示。
+11. **设备枚举顺序不稳定**，`List.Equals` 比较会误判"一直在变" → 必须排序后比或用签名串。
+12. **正在运行的程序写日志时 `File.ReadAllText` 会报"文件正由另一进程使用"** → 用 `FileShare.ReadWrite`。
+13. **没有管理员权限时 `pnputil /scan-devices` 和 `/restart-device` 都 Access is denied**。
+14. **`F:\workspace\atk-tray` 曾被整个删除**（11/20 上午），源码从会话快照重放还原 —— 见 4.5。
+
+### 4.4 开机自启：原实现有真 bug，已改成自愈
+
+**旧实现的问题**：
+
+```csharp
+return v != null && v.ToString().Contains("AtkBatteryTray");   // 只看名字
+```
+
+只判断注册表里有没有这个名字，**从不核对路径是否还指向当前 exe**。
+用户把 exe 从旧目录挪到 `F:\Ready_Software\ATKBatteryTray-1.0\` 之后，
+菜单依然显示"已勾选"，但 Run 项指向一个死路径 → **开机静默失效**。
+日志实证：11/19 19:11 登录时自动启动**成功**（登录后 25 秒启动），
+11/20 08:52 与 13:58 两次登录**都没有启动记录**，用户手动启动——
+因为 exe 挪走了、Run 项还指着旧路径。
+
+**新实现**（`Program.cs` 的 `SyncAutoStart()` / `IsAutoStartEnabled()`）：
+
+| 场景 | 行为 |
+|---|---|
+| 意图=开 + 注册表指向失效/缺失 | 用当前 exe 重写，日志记"开机自启已自动修复: …（原指向 …）" |
+| 意图=开 + 无注册表项 | 补写 |
+| 意图未设 + 注册表正好指向当前 exe | 采纳为开（外部方式开启的），写进 settings.ini |
+| 意图=关 + 注册表指向已不存在的旧路径 | 清理掉，不留静默失效的坑 |
+
+意图存 `settings.ini` 的 `AutoStart=1`（权威来源），注册表只是"执行体"。
+`IsAutoStartEnabled()` 改为**比对完整路径**，所以菜单勾选状态永远反映真实有效性。
+四种场景已全部实测通过（2026-11-20）。
+
+### 4.5 源码被删后的还原方法（可复用）
+
+项目目录整个被删除，回收站里也没有。
+会话快照 `%USERPROFILE%\.minimax\v2\sessions\<会话>\snapshots\g*.jsonl` 里
+存着**每一次 `write`/`edit` 工具调用的完整参数**：
+
+- 路径：`.message.content[i].arguments`
+- `write`：`{path, content}`；`edit`：`{file_path, old_string, new_string, replace_all}`
+
+用 Python 遍历 JSONL、按行号顺序重放即可还原每个文件的最终状态
+（脚本为会话临时目录下的 `restore_src.py`，未包含在本仓库内）。
+`AtkModels.cs` 是脚本从 JS 生成的，重放不回来 → 直接用**原始抽取命令**
+（同样从快照里捞出来）从 ATK HUB 前端 `useRemoteConfig-*.js` 重新抽 176 条型号表。
+
+### 4.6 接收器热插拔：拔出后必须显式释放通道（2026-11-20）
+
+**坑**：接收器在**正常工作状态下**被拔出时，HID 句柄已经失效，但 `_dongle` 仍然非空。
+而 `Poll()` 只在 `_dongle == null` 时才 `AtkDongle.Open()`，
+于是插回来时**不会重建通道** —— 得等"通道无响应"分支自己判死再等下一轮
+（用户把轮询间隔设成 600s 的话就是 10 分钟空窗）。
+
+**修法**：轮询开头先判 USB 层的接收器在不在，不在就把失效通道显式释放并置空，
+同一轮立刻重新 `Open()`：
+
+```csharp
+bool receiverPresent = AtkDongle.IsReceiverPresent();
+if (_dongle != null && !_dongle.IsDirectMouse && !receiverPresent)
+{
+    Log.Write("检测到 2.4G 接收器已拔出，释放通道…");
+    try { _dongle.Dispose(); } catch { }
+    _dongle = null;
+}
+```
+
+配合 2 秒快速监视器（`CheckUsbCharge()`，同时监视 PID_101A 在不在），
+**拔出 → 插回 → 恢复读数实测 10 秒**：
+
+```
+[15:11:47] 当前电量: 100%  电压=4168mV  鼠标在线=True  型号=ATK F1 PRO
+[15:11:53] 读失败 err=1167                          ← 拔出
+[15:11:53] USB 状态变化: ... 接收器=False → 立即刷新
+[15:11:53] 检测到 2.4G 接收器已拔出，释放通道…      ← 新逻辑
+[15:11:59] 已连接2.4G 接收器: ATK Mouse 1K Dongle    ← 插回，6 秒
+[15:12:03] 当前电量: 100%  电压=4168mV  鼠标在线=True  型号=ATK F1 PRO
+```
+
+`IsUsbDevicePresent()` 是**遍历注册表实例列表**再逐个 `CM_Locate_DevNode`，
+所以插到任何端口都能认出来，不依赖固定实例号。
+
+### 4.7 托盘图标改成"胶囊"（2026-11-20）
+
+用户要求图标更圆润，先给了 6 个方案（方正/圆润经典/胶囊/甜甜圈/实心圆角/圆润+粗闪电），
+又试了"底部整半圆"的拱形系（被判"形状仍应是横着的"而否掉），最后**选定方案 2 胶囊**。
+
+实现（`src\BatteryIcon.cs` 重写）：
+
+- 外壳：圆角矩形路径，`r = h/2` 即为胶囊形；坐标 `RoundRect(3.5s, 8.5s, 21s, 15s, 7.5s)`，
+  描边 2.2s。
+- 正极头：右端圆头小柱 `RoundRect(24.8s, 13s, 4.4s, 6s, 2.2s)`。
+- 电量条：同样是胶囊 `RoundRect(5.6s, 10.6s, w, 10.8s, 5.4s)`，
+  **先画电量条再描边**，让描边压住边缘。
+- 电量太小时（w < 2r）给一个最小"药丸"宽度，避免变成看不见的细线。
+- 闪电：金色实心多边形（与旧版同款）+ 深金描边。
+
+`RoundRect()` 里 `r = Math.Min(r, Math.Min(w,h)/2)`，所以传 `h/2` 就自动得到胶囊。
+
+**图标方案预览工具**（不参与主程序编译，只是设计 playground）：
+`src\BatteryIconVariants.cs` + `src\IconVariantsPreview.cs` →
+`build\IconVariantsPreview.exe`，输出到 `preview_variants\`。
+用真实部署代码出图用 `src\IconPreview.cs`（`build\IconPreview.exe` → `preview\`）。
+
+**顺带修掉的绘制 bug（重要）**：写变体时把闪电顶点算在 32 空间却**忘了乘缩放系数 `s`**，
+于是 64px 预览里闪电跑到左上角、32px 托盘尺寸下刚好被掩盖，看不出来。
+凡是"在 32 空间算坐标再乘 s"的绘制代码，都要检查这一条。
+
+**顺带发现**：`python` 命令在本机只是 Microsoft Store 的桩（执行返回 9009，无输出），
+不能用来做文件改写；改用 `.NET File.ReadAllText/WriteAllText` + `UTF8Encoding(false)` 拼接，
+并且**中文片段要单独存成 UTF-8 文件再读入**，不能直接写进 `.ps1`（PS 5.1 按 ANSI 读）。
+
+### 4.8 Windows 11 通知：经典气泡被静默丢弃 → AUMID + 现代 toast（2026-11-23）
+
+**现象**：低电量提醒的代码路径完全正常（日志里确实写了"低电量提醒: 95%"），
+但屏幕上**什么都不会弹**，通知中心也是空的。
+
+**排查过程（逐个排除）**：策略项（`Policies\Explorer` 无 `DisableBalloonTips`）、
+专注助手、`Microsoft.Explorer.Notification.*` 开关、`ShellExperienceHost`/`explorer` 进程正常、
+无 WNS 服务项、`ToastEnabled` 取值、显式 AUMID、延迟调用 —— 共 7 种可能全部排除。
+决定性证据：`wpndatabase.db`（+`-wal`）在测试期间**零写入**。
+
+**最终靠事件日志定位**（关键，别再重复踩坑）：
+`Microsoft-Windows-PushNotification-Platform/Operational` 里直接写着失败原因：
+
+```
+Id=3150 Error: Processing of Local Notification has failed:
+  NotificationType [toast] AppId [ATK.BatteryTray]
+  PolicyReason [GlobalSettingDisabled]
+```
+
+于是改走 **AUMID 注册 + 现代 toast API**，一共踩了 **5 个坑**，每一个都得单看现象：
+
+1. **全局开关被服务缓存**：`HKCU\...\PushNotifications\ToastEnabled` 从 0 改成 1 之后，
+   `WpnUserService_cc09acd` 仍然报 `GlobalSettingDisabled` —— 服务在开机时就把旧值缓存了。
+   **必须重启该服务**（`Restart-Service WpnUserService_<hash>`）并顺带重启 `ShellExperienceHost`，
+   之后事件才变成 `Id=3153 Toast ... is delivered`。
+2. **`.lnk` 里必须写 `System.AppUserModel.ID`**：属性键
+   `PROPERTYKEY{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3, pid=5}`，值是 AUMID 字符串。
+3. **`PROPVARIANT` 在 x64 上是 24 字节，不是 16**（联合体里含 16 字节的 `DECIMAL`）。
+   写成 16 字节时 `SetValue` **静默失败**（HRESULT 被 `void` 声明吞掉），
+   `.lnk` 里根本没有 AUMID 字符串，toast 永远被丢弃。
+   修法：`[StructLayout(LayoutKind.Explicit, Size = 24)]` + 补 `wReserved1..3`，
+   并把所有 COM 方法改成 `[PreserveSig] int` 以便检查 HRESULT。
+4. **快捷方式绝对不能带 `Hidden` 属性**：隐藏的 `.lnk` 不会被 shell 的 AppResolver 收录，
+   现象极具迷惑性 —— 事件日志显示 `is delivered`，但横幅不出现、通知中心是空的。
+   去掉 Hidden 后，Shell-Core 日志立刻出现：
+   `Shortcut for application ATK 电池托盘 with ID ATK.BatteryTray ... is added to app resolver cache.`
+   （AppResolver 扫描有几十秒延迟，改完属性后要等一轮。）
+5. **显示链路本身是好的**：拿一个已被收录的 AUMID（`com.electron.Feishu`）发 toast，
+   横幅**立刻正常弹出** —— 这一步是决定性的，用来区分"系统坏了"还是"我们的 AUMID 没被收录"。
+
+**最终实现**（`src\Toast.cs`）：
+- 进程启动时 `SetCurrentProcessExplicitAppUserModelID("ATK.BatteryTray")`；
+- 在开始菜单注册 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\ATK 电池托盘.lnk`
+  （写 AUMID 属性 → `Commit` → `Save` → 读回校验）；
+- 通知用 `Windows.UI.Notifications` 的 `ToastGeneric` XML + `CreateToastNotifier(AppId).Show()`；
+- 任何一步失败都回退经典 `NotifyIcon.ShowBalloonTip`。
+
+**副作用（必须知道）**：开始菜单里会多一个"ATK 电池托盘"条目 —— 这是 AUMID 注册的载体，
+删掉它通知就失效。
+
+**编译变化**：`Toast.cs` 需要 WinRT 引用，且 `csc` 还要补三个 facade：
+
+```
+/reference:"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.22621.0\Windows.winmd"
+/reference:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.WindowsRuntime.dll"
+/reference:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.dll"
+/reference:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.InteropServices.WindowsRuntime.dll"
+```
+
+少 `System.Runtime.dll` 会报 `CS0012 类型"System.Attribute"在未被引用的程序集 System.Runtime 中定义`。
+
+**顺带做的**：给 exe 内嵌多尺寸 `.ico`（`src\MakeIcon.cs` → `build\AtkTray.ico`，
+`csc /win32icon:`）。因为通知横幅的图标取自"快捷方式 → 图标 → exe 资源"，
+exe 里没有图标资源时横幅会显示一个默认的白色"文档"图标，很难看。
+
+### 4.9 通知横幅图标随电量变色 + 电量填充量失真（2026-11-23）
+
+用户问"20% 弹出时左上角图标会变红吗"——**不会**：横幅左上角的图标是 exe 内嵌的
+**静态**应用图标（`/win32icon:` 资源），每次通知长得一模一样。
+
+**让横幅图标跟着电量走**：toast 的 `ToastGeneric` 绑定支持 `appLogoOverride`：
+
+```xml
+<binding template="ToastGeneric">
+  <text>标题</text><text>正文</text>
+  <image placement="appLogoOverride" hint-crop="none" src="file:///C:/.../toast_logo.png"/>
+</binding>
+```
+
+`Program.Notify()` 在发通知前把当前电量的胶囊图标存成
+`%APPDATA%\ATKBattery\toast_logo.png`（256×256 PNG），再把路径交给 `Toast.Show()`。
+横幅里于是有**两个图标**：标题行的小图标 = 应用身份（固定蓝色，刻意避开红/橙/绿
+三个电量色，免得"蓝色应用图标 + 红色电量图标"看着矛盾），
+正文左侧的大图标 = 当前电量。
+
+**顺带修掉一个真失真**：原绘制代码里有一条"最小药丸"下限
+`if (w < ir*2) w = ir*2`（`ir = ih/2 = 5.4`），意思是填充宽不足两个直径时就拉宽到
+`ir*2 = 10.8` 单位 —— 而内腔只有 16.6 单位宽，**于是 20% 被画成 65% 满**，
+严重夸大电量。已删除。
+
+改为按 `电量^1.5` 做感知压缩（用户明确要求"20% 看着像 10% 就行"）：
+
+| 实际 | 100 | 90 | 75 | 50 | 40 | 30 | **20** | 15 | 10 |
+|---|---|---|---|---|---|---|---|---|---|
+| 填充 | 100% | 85% | 65% | 35% | 25% | 16% | **9%** | 6% | 3% |
+
+32px 托盘尺寸下 20% 仍是一根清晰的红条（红色本身就是"低电量"的主信号），
+精确数值始终以托盘提示和通知正文为准。
+
+**顺带**：托盘图标的红色起点从 ≤15% 提到 **≤20%**（用户指定），
+于是低电量提醒一触发，图标就是红色。
+
+## 5. 目录结构
+
+```
+F:\workspace\atk-tray\
+├─ src\AssemblyInfo.cs    程序集版本信息（1.1.0，exe 属性面板可见）
+├─ src\AtkDongle.cs      协议实现（枚举 + Compx 帧 + 读/写/命令 + 推送事件）
+├─ src\AtkModels.cs      型号表（176 条 cid/mid → 官方型号名）
+├─ src\BatteryIcon.cs    托盘图标绘制（灰壳 + 电量色 + 闪电）
+├─ src\Toast.cs          Windows 11 原生通知（AUMID 注册 + 现代 toast）
+├─ src\MakeIcon.cs       多尺寸 .ico 生成器（给 exe 嵌图标资源）
+├─ src\Program.cs        托盘程序本体（含开机自启自愈逻辑）
+├─ src\AtkQuery.cs       命令行调试工具
+├─ src\IconPreview.cs    图标预览渲染工具
+├─ src\ChargeWatch.cs    充电状态监测（双通道并行：0xFF02 + 0xFF04 各开一条）
+├─ src\DeviceWatch.cs    设备插拔监视
+├─ src\CompxScan.cs      扫描所有 Compx 通道
+├─ src\BatteryProbe.cs   电量命令超时行为诊断
+├─ src\CmdScan.cs        命令号穷举扫描
+├─ src\FrameDiff.cs      帧快照 / 持续记录
+├─ src\RawEnum.cs        裸 SetupAPI 枚举诊断
+├─ src\PnpEnum.cs        PnP API 枚举诊断
+├─ tools\HidProbe.cs     早期探针，保留作证据
+├─ build\*.exe           编译产物 + preview\*.png 图标预览
+├─ release\              发布目录
+├─ ATKBatteryTray-1.1.0.zip  发布包（单 exe）
+└─ build.ps1             一键编译脚本
+```
+
+编译命令见 `build.ps1`（`csc.exe` + `/codepage:65001`）。
+运行时配置与日志：`%APPDATA%\ATKBattery\settings.ini`、`%APPDATA%\ATKBattery\app.log`。
+
+## 6. 下一步
+
+- [x] 写用户向 README（安装、开机自启、常见问题）
+- [x] 用 cid/mid 映射出具体型号名（内置 176 条型号表，"ATK F1 PRO"）
+- [x] 图标改为中灰外壳 + 高饱和电量色，深浅任务栏都清晰
+- [x] 打包发布 `ATKBatteryTray-1.0.zip`（单 exe）
+- [x] 修"鼠标休眠误报离线"（最近有效电量兜底 + 推送缓存 + 新鲜度标注）
+- [x] 接入设备主动推送 cmd4 / cmd3 / cmd10
+- [x] 双通道（鼠标本体 0xFF04 优先，回退接收器 0xFF02）
+- [x] 定位插线后设备栈失效根因（USB 设备描述符读取失败，非程序问题）
+- [x] 定位充电标志位来源（`frame[6]`，三处源码交叉确认）
+- [x] 对照实验确认充电时 2.4G 链路存活 → 闪电图标可在 2.4G 上实现
+- [x] 修开机自启"挪动 exe 后静默失效"（路径核对 + 启动自愈）
+- [x] 源码被删后从会话快照完整还原
+- [x] **证伪 `frame[6]` 判据**（95%→100% 充电全程恒为 0）→ 改用 USB 层"供电已接入"判定，
+      并加 2 秒快速监视器，插线 2 秒内出闪电
+- [x] **低电量提醒改成 Windows 11 原生 toast 横幅**（AUMID 注册 + `Windows.UI.Notifications`），
+      经典气泡在本机被系统静默丢弃，见 4.8
+- [ ] （可选）实现 N 枚举的 `GetBatteryChargingStatus=15`（63 字节 `H` 帧传输层），
+      可拿到官方语义的正向充电标志，还能额外拿到"剩余充电时间"。
+- [ ] （可选）给"疑似充电中"加更强的设备归属判定（对比失败节点与 ATK 设备的 USB 端口位置），
+      降低 `VID_0000&PID_0002` 非 ATK 专属带来的误报。

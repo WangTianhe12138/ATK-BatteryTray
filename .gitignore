@@ -1,0 +1,20 @@
+# ---- 编译产物（不入库）----
+build/
+release/
+*.exe
+*.dll
+*.ico
+*.zip
+*.log
+
+# 运行时生成
+toast_logo.png
+
+# 编辑器 / 系统
+.vs/
+.vscode/
+Thumbs.db
+desktop.ini
+*.bak
+*.bak2
+*.bak3
