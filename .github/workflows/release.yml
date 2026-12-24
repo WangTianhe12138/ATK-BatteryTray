@@ -32,14 +32,20 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Resolve version
         shell: pwsh
         run: |
-          $ver = $env:TAG -replace '^v', ''
-          if ($ver -notmatch '^\d+\.\d+\.\d+') { throw "cannot derive a version from tag '$env:TAG'" }
+          $tag = $env:TAG
+          if ($tag -match '^v?(\d+\.\d+\.\d+)(?:-(.+))?$') {
+            $ver = $Matches[1]
+            $pre = if ($Matches[2]) { 'true' } else { 'false' }
+          } else {
+            throw "cannot derive a version from tag '$tag'"
+          }
           "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PRERELEASE=$pre" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Stamp version into AssemblyInfo.cs
         shell: pwsh
@@ -66,6 +72,7 @@ jobs:
           $args = @('release', 'create', $env:TAG, $zip, '--title', $env:TAG)
           if (Test-Path 'release-notes.md') { $args += @('--notes-file', 'release-notes.md') }
           else { $args += '--generate-notes' }
+          if ($env:PRERELEASE -eq 'true') { $args += '--prerelease' }
           if ($env:DRAFT -eq 'true') { $args += '--draft' }
           gh @args
-          gh release view $env:TAG --json url,tagName,isDraft
+          gh release view $env:TAG --json url,tagName,isDraft,isPrerelease

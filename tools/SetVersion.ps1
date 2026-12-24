@@ -12,7 +12,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-if ($Version -notmatch '^\d+\.\d+\.\d+') { throw "not a 3-part version: $Version" }
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "not a plain 3-part version: $Version" }
 
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $file = Join-Path $root 'src\AssemblyInfo.cs'
