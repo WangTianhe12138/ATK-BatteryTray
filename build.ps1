@@ -58,6 +58,12 @@ Write-Host 'Building AtkQuery.exe (debug CLI) ...' -ForegroundColor Cyan
     "$src\AtkDongle.cs" "$src\AtkModels.cs" "$src\AtkQuery.cs"
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 
+Write-Host 'Building RawProbe.exe (raw report dumper) ...' -ForegroundColor Cyan
+& $csc /nologo /codepage:65001 /platform:x64 `
+    /out:"$build\RawProbe.exe" `
+    "$src\AtkDongle.cs" "$src\AtkModels.cs" "$src\RawProbe.cs"
+if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+
 Write-Host 'Building ChargeWatch.exe (dual-channel charge probe) ...' -ForegroundColor Cyan
 & $csc /nologo /codepage:65001 /platform:x64 /optimize+ `
     /out:"$build\ChargeWatch.exe" `
