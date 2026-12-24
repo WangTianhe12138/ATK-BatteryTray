@@ -19,7 +19,9 @@ namespace AtkTray
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ATKBattery");
         public static string FilePath = Path.Combine(Dir, "settings.ini");
 
-        public static int PollSeconds = 20;
+        /// <summary>轮询间隔（秒）。默认 180：鼠标电量变化很慢，
+        /// 短间隔只会多占接收器通道；设备主动推送与 2 秒 USB 监视器不受它影响。</summary>
+        public static int PollSeconds = 180;
         public static int LowThreshold = 20;
         public static string DeviceLabel = "";   // 留空 = 自动识别
         public static bool NotifyLow = true;
