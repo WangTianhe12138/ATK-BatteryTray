@@ -1,0 +1,71 @@
+name: Release
+
+# Push a tag like v1.2.0 and GitHub builds the exe and publishes the release.
+# Forking this repo works the same way -- no local setup needed on the runner.
+on:
+  push:
+    tags:
+      - 'v*'
+  # Manual trigger, useful for testing the pipeline without publishing:
+  #   Actions -> Release -> Run workflow -> tag=v1.2.0, draft=true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to build, e.g. v1.2.0'
+        required: true
+        type: string
+      draft:
+        description: 'Create the release as a draft (dry run)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: windows-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        shell: pwsh
+        run: |
+          $ver = $env:TAG -replace '^v', ''
+          if ($ver -notmatch '^\d+\.\d+\.\d+') { throw "cannot derive a version from tag '$env:TAG'" }
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Stamp version into AssemblyInfo.cs
+        shell: pwsh
+        run: .\tools\SetVersion.ps1 -Version $env:VERSION
+
+      - name: Build
+        shell: pwsh
+        run: .\build.ps1
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $zip = "ATKBatteryTray-$env:VERSION.zip"
+          Compress-Archive -Path build\AtkBatteryTray.exe -DestinationPath $zip
+          Get-Item $zip | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Create GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          $zip = "ATKBatteryTray-$env:VERSION.zip"
+          $args = @('release', 'create', $env:TAG, $zip, '--title', $env:TAG)
+          if (Test-Path 'release-notes.md') { $args += @('--notes-file', 'release-notes.md') }
+          else { $args += '--generate-notes' }
+          if ($env:DRAFT -eq 'true') { $args += '--draft' }
+          gh @args
+          gh release view $env:TAG --json url,tagName,isDraft

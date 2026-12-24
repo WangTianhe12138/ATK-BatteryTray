@@ -177,7 +177,32 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
 （需要 Windows 自带的 `csc.exe`；注意编译参数里的 `/codepage:65001`，否则中文乱码。
-`Toast.cs` 用到 WinRT，`build.ps1` 会自动带上 `Windows.winmd` 与
-`System.Runtime.WindowsRuntime.dll` / `System.Runtime.dll` /
-`System.Runtime.InteropServices.WindowsRuntime.dll` 三个引用，少一个都会编译失败。
+`Toast.cs` 用到 WinRT，`build.ps1` 会自动带上 `Windows.winmd`（按已安装的
+Windows SDK 版本动态查找）与 `System.Runtime.WindowsRuntime.dll` /
+`System.Runtime.dll` / `System.Runtime.InteropServices.WindowsRuntime.dll`
+三个引用，少一个都会编译失败。
 脚本还会先用 `MakeIcon.exe` 生成 `build\AtkTray.ico` 再用 `/win32icon:` 嵌进 exe。）
+
+## 发版
+
+发版走 GitHub Actions，推一个 `v*` 标签就会自动编译并发布 Release：
+
+```powershell
+git tag v1.2.0
+git push origin v1.2.0
+```
+
+工作流（`.github\workflows\release.yml`）会在 runner 上：
+
+1. 从标签取版本号，用 `tools\SetVersion.ps1` 写进 `src\AssemblyInfo.cs`
+   （所以 exe 属性面板里的版本号会跟着标签走，不用手改）；
+2. 跑 `build.ps1`；
+3. 打包 `ATKBatteryTray-<版本>.zip`；
+4. 用 `GITHUB_TOKEN` 建 Release 并附上这个 zip。
+
+Release 正文取自仓库根目录的 `release-notes.md` —— **发版前记得先改它**。
+想先干跑一次验证流水线，用 Actions 页面手动触发并把 `draft` 勾上即可
+（草稿不会公开，确认无误再发布）。
+
+> 只有 `.github\workflows\release.yml` 里的 `workflow_dispatch` 触发器支持手动运行；
+> 标签推送会自动触发。

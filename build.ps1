@@ -19,9 +19,26 @@ if ($LASTEXITCODE -ne 0) { throw 'MakeIcon build failed' }
 if ($LASTEXITCODE -ne 0) { throw 'MakeIcon run failed' }
 
 # WinRT references are required by Toast.cs (Windows.UI.Notifications).
-$winmd = 'C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.22621.0\Windows.winmd'
+# The SDK version differs between machines (CI runners ship a different one),
+# so look the winmd up instead of hardcoding a path.
+$unionRoot = 'C:\Program Files (x86)\Windows Kits\10\UnionMetadata'
+$winmd = $null
+if (Test-Path $unionRoot) {
+    $sdkDirs = Get-ChildItem $unionRoot -Directory |
+        Where-Object { $_.Name -match '^\d+\.\d+' } |
+        Sort-Object { [version]($_.Name -replace '[^0-9.].*$', '') } -Descending
+    foreach ($d in $sdkDirs) {
+        $candidate = Join-Path $d.FullName 'Windows.winmd'
+        if (Test-Path $candidate) { $winmd = $candidate; break }
+    }
+}
+if (-not $winmd) { throw "Windows.winmd not found under $unionRoot" }
+Write-Host "Using Windows.winmd: $winmd" -ForegroundColor DarkGray
+
 $fx = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319'
-if (-not (Test-Path $winmd)) { throw "Windows.winmd not found: $winmd" }
+foreach ($dll in @('System.Runtime.WindowsRuntime.dll', 'System.Runtime.dll', 'System.Runtime.InteropServices.WindowsRuntime.dll')) {
+    if (-not (Test-Path (Join-Path $fx $dll))) { throw "missing framework assembly: $fx\$dll" }
+}
 
 & $csc /nologo /codepage:65001 /platform:x64 /target:winexe /optimize+ `
     /out:"$build\AtkBatteryTray.exe" `
