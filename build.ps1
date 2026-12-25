@@ -70,6 +70,18 @@ Write-Host 'Building ChargeWatch.exe (dual-channel charge probe) ...' -Foregroun
     "$src\AtkDongle.cs" "$src\AtkModels.cs" "$src\ChargeWatch.cs"
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 
+Write-Host 'Building Ff06Probe.exe (0xFF06 new-protocol prober) ...' -ForegroundColor Cyan
+& $csc /nologo /codepage:65001 /platform:x64 `
+    /out:"$build\Ff06Probe.exe" `
+    "$src\AtkDongle.cs" "$src\AtkModels.cs" "$src\Ff06Probe.cs"
+if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+
+Write-Host 'Building UsbDescDump.exe (HID report descriptor dumper) ...' -ForegroundColor Cyan
+& $csc /nologo /codepage:65001 /platform:x64 `
+    /out:"$build\UsbDescDump.exe" `
+    "$src\UsbDescDump.cs"
+if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+
 Write-Host 'Building IconPreview.exe ...' -ForegroundColor Cyan
 & $csc /nologo /codepage:65001 /platform:x64 `
     /out:"$build\IconPreview.exe" `

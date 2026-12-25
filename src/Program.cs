@@ -27,6 +27,25 @@ namespace AtkTray
         public static bool NotifyLow = true;
         /// <summary>用户是否开启了开机自启（意图，权威来源）</summary>
         public static bool AutoStart = false;
+        /// <summary>最近一次"可信"电量百分比（-1=还没有）。
+        /// 可信 = 非充电派生值。充电期间鼠标本体通道报的是充电端电压派生值（假），
+        /// 不能存进来；这个值用于充电中托盘显示"充电前真实电量"，并跨重启保留。</summary>
+        public static int LastPercent = -1;
+        /// <summary>LastPercent 的记录时刻（unix 秒，0=未知）</summary>
+        public static long LastPercentTime = 0;
+
+        /// <summary>日期时间转 unix 秒（.NET 4.0 没有 DateTimeOffset.ToUnixTimeSeconds）</summary>
+        public static long UnixSeconds(DateTime t)
+        {
+            return (long)(t.ToUniversalTime() - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+        }
+
+        /// <summary>unix 秒转本地时间</summary>
+        public static DateTime FromUnixSeconds(long s)
+        {
+            if (s <= 0) return DateTime.MinValue;
+            return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(s).ToLocalTime();
+        }
 
         public static void Load()
         {
@@ -46,6 +65,8 @@ namespace AtkTray
                         else if (k == "DeviceLabel") DeviceLabel = v;
                         else if (k == "NotifyLow") NotifyLow = v == "1";
                         else if (k == "AutoStart") AutoStart = v == "1";
+                        else if (k == "LastPercent") LastPercent = (int)Math.Max(-1, Math.Min(100, long.Parse(v)));
+                        else if (k == "LastPercentTime") LastPercentTime = long.Parse(v);
                     }
                     catch { }
                 }
@@ -65,6 +86,8 @@ namespace AtkTray
                     "DeviceLabel=" + DeviceLabel,
                     "NotifyLow=" + (NotifyLow ? "1" : "0"),
                     "AutoStart=" + (AutoStart ? "1" : "0"),
+                    "LastPercent=" + LastPercent,
+                    "LastPercentTime=" + LastPercentTime,
                 });
             }
             catch (Exception e) { Log.Write("保存设置失败: " + e.Message); }
@@ -116,6 +139,21 @@ namespace AtkTray
         bool _charging;
         /// <summary>最近一次"非充电状态下"读到的电量（充电期间设备报的百分比不可信，见 Apply()）</summary>
         int _preChargePercent = -1;
+        /// <summary>充电前真实电量的记录时刻</summary>
+        DateTime _preChargeTime = DateTime.MinValue;
+        /// <summary>当前显示的百分比是不是"实时读数"（false = 充电中沿用充电前的读数）</summary>
+        bool _chargingValueLive;
+        /// <summary>当前通道是不是 2.4G 接收器（它报的是真实 SOC）</summary>
+        bool _isDongleChannel;
+
+        /// <summary>
+        /// 充电端电压饱和阈值（mV），**只用于鼠标本体(USB-C)通道**。
+        /// 2026-12-25 实测：真实电量 55% 时电池电压约 3900mV；一旦插上 USB-C，
+        /// 鼠标本体通道改报"充电端电压"，3 分钟内就冲到 4200mV 以上并把百分比顶到 95%/100%。
+        /// 本体通道上充电中且电压 >= 该阈值的读数，都是充电端电压派生值，不可信。
+        /// （2.4G 接收器通道走无线链路，报的是真实 SOC，不受此阈值影响。）
+        /// </summary>
+        const int ChargeSaturationMv = 4150;
         bool _online;
         bool _lowNotified;
         string _modelName = "";
@@ -226,6 +264,15 @@ namespace AtkTray
             _uiTimer.Start();
 
             Log.Write("程序启动, 轮询间隔 " + Settings.PollSeconds + "s");
+            if (Settings.LastPercent >= 0)
+            {
+                // 恢复上一次记录的可信电量：万一启动时鼠标正在充电，
+                // 托盘也能显示"充电前真实电量"而不是"电量未知"
+                _preChargePercent = Settings.LastPercent;
+                _preChargeTime = Settings.FromUnixSeconds(Settings.LastPercentTime);
+                Log.Write("恢复上次记录电量: " + _preChargePercent + "%  记录于 " +
+                          (_preChargeTime == DateTime.MinValue ? "未知时间" : _preChargeTime.ToString("yyyy-MM-dd HH:mm:ss")));
+            }
             Poll();
         }
 
@@ -432,6 +479,21 @@ namespace AtkTray
             }
         }
 
+        /// <summary>
+        /// 记住一次"可信"的电量读数并落盘。
+        /// 充电中（鼠标本体通道报充电端电压派生值）的读数不会走到这里，
+        /// 所以 settings.ini 里的 LastPercent 永远是真实的剩余电量，
+        /// 用来在充电期间（甚至重启程序后）显示"充电前读数"，而不是"电量未知"。
+        /// </summary>
+        void RememberPercent(int pct)
+        {
+            if (pct < 0 || pct > 100) return;
+            if (pct == Settings.LastPercent) return;     // 没变化就不写盘
+            Settings.LastPercent = pct;
+            Settings.LastPercentTime = Settings.UnixSeconds(DateTime.Now);
+            Settings.Save();
+        }
+
         /// <summary>设备主动推送电量时的即时刷新（插线充电能立刻看到闪电图标）</summary>
         void ApplyPush(BatteryInfo b)
         {
@@ -446,15 +508,30 @@ namespace AtkTray
                 // 即鼠标在 2.4G 上确实有响应，两个条件组合才判充电。
                 _charging = b.Charging || _wiredPresent || _usbFailedPresent;
 
-                // 同 Apply()：充电期间的百分比是充电端电压派生值，不采用，保留充电前读数。
-                if (_charging)
-                {
-                    if (_percent < 0 && _preChargePercent >= 0) _percent = _preChargePercent;
-                }
-                else
+                // 同 Apply()：走鼠标本体通道时，充电期间的百分比可能是"充电端电压派生值"，
+                // 用电压是否饱和来判断可信度；不可信时保留充电前的真实读数。
+                // 走 2.4G 接收器通道时，报的是无线链路上的真实 SOC，直接采用。
+                bool bodyPath = !_isDongleChannel;
+                bool derived = _charging && bodyPath && b.VoltageMv >= ChargeSaturationMv;
+                bool valid = b.Percent >= 0 && b.Percent <= 100;
+                bool trusted = valid && !derived;
+                if (trusted)
                 {
                     _percent = b.Percent;
                     _preChargePercent = b.Percent;
+                    _preChargeTime = DateTime.Now;
+                    _chargingValueLive = _charging;
+                    RememberPercent(b.Percent);
+                }
+                else
+                {
+                    _chargingValueLive = false;
+                    if (_percent < 0)
+                    {
+                        _percent = _preChargePercent;
+                        Log.Write("推送采用充电前读数: " + _percent + "%（设备上报 " + b.Percent +
+                                  "%/" + b.VoltageMv + "mV，充电端电压派生值，不采用）");
+                    }
                 }
 
                 _lastKnownPercent = _percent;
@@ -467,13 +544,15 @@ namespace AtkTray
                 _tray.Text = Truncate(name + ": " + _percent + "%" + (_charging ? " 充电中" : ""), 63);
 
                 string detail = name + " · " + _percent + "%";
-                if (_charging) detail += " · 充电中（电量为充电前读数）";
+                if (_charging) detail += _chargingValueLive ? " · 充电中（实时电量）" : " · 充电中（显示充电前读数）";
                 _statusItem.Text = "状态：" + detail;
 
                 if (wasCharging != _charging)
                 {
                     Log.Write("推送: 充电状态 " + (wasCharging ? "充电中" : "未充电") + " -> " +
-                              (_charging ? "充电中" : "未充电") + "  电量 " + _percent + "%");
+                              (_charging ? "充电中" : "未充电") + "  电量 " + _percent + "%" +
+                              (_charging ? "  通道=" + (_isDongleChannel ? "2.4G 接收器" : "鼠标本体") +
+                                           (_chargingValueLive ? "（实时）" : "（充电前读数）") : ""));
                     if (_charging)
                         Notify("ATK 鼠标", "检测到充电中，当前电量 " + _percent + "%。", ToolTipIcon.Info);
                 }
@@ -586,9 +665,24 @@ namespace AtkTray
                     if (wiredNow)
                     {
                         _charging = true;
-                        _tray.Icon = BatteryIcon.Get(0, true, false);
-                        _tray.Text = Truncate(name + ": 充电中（电量未知）", 63);
-                        _statusItem.Text = "状态：" + name + " · 充电中 · 充电期间设备报的百分比不可信，拔线后自动刷新真实电量";
+                        _chargingValueLive = false;
+                        // 读不到新数据时仍显示"充电前最后一次真实读数"（跨重启从 settings.ini 恢复），
+                        // 绝不用"电量未知"这种等于没信息的文案
+                        if (_preChargePercent >= 0)
+                        {
+                            _percent = _preChargePercent;
+                            _tray.Icon = BatteryIcon.Get(_percent, true, false);
+                            _tray.Text = Truncate(name + ": " + _percent + "% 充电中", 63);
+                            _statusItem.Text = "状态：" + name + " · " + _percent +
+                                               "% · 充电中（显示充电前读数）· 鼠标已休眠，暂读不到实时数据";
+                        }
+                        else
+                        {
+                            _tray.Icon = BatteryIcon.Get(0, true, false);
+                            _tray.Text = Truncate(name + ": 充电中", 63);
+                            _statusItem.Text = "状态：" + name +
+                                               " · 充电中 · 尚未记录到插线前的电量，拔线后自动刷新真实电量";
+                        }
                         return;
                     }
                     _tray.Icon = BatteryIcon.Get(0, false, true);
@@ -617,20 +711,41 @@ namespace AtkTray
                 bool chargingByUsb = res.UsbFailed && battery.Ok;
                 _charging = battery.Charging || res.Wired || chargingByUsb;
 
-                // 充电期间设备报的"百分比"不是剩余容量（2026-12-25 实测）：
-                //   插上 USB-C 后 3 分钟就从 55% 跳到 95%，并一直冻在 95%（40 分钟不动）；
-                //   鼠标满电时（本体通道 4.23V、接收器 4.18V 报 100%）本体通道仍报 95%。
-                // 那是**充电端电压派生值** —— 插上瞬间端子电压就被充到 4.2V 附近，读数直接饱和。
-                // 所以充电中不采用设备报的百分比，保留"充电前最后一次真实读数"，
-                // 免得托盘显示"瞬间充满"。
-                if (_charging)
-                {
-                    if (_percent < 0 && _preChargePercent >= 0) _percent = _preChargePercent;
-                }
-                else
+                // 充电期间设备报的"百分比"分两种情况，要区别对待（见 NOTES.md 4.11/4.12）：
+                //   A. 鼠标本体(USB-C 直连)通道：报的是**充电端电压派生值**，
+                //      插上瞬间端子电压就被充到 4.2V 附近，读数直接饱和
+                //      （实测 55% → 3 分钟内跳到 95% → 40 分钟不动），
+                //      所以这种读数不能采用，改用"充电前最后一次真实读数"。
+                //   B. 2.4G 接收器通道：报的是鼠标经无线链路上报的电池 SOC，
+                //      与充电端电压无关，是真值，可以直接用（还会随充电真实上涨）。
+                // 判据：充电中 + 走本体通道 + 电压已饱和(>=4150mV) → 派生值，不采用。
+                bool bodyPath = !res.IsDongle;
+                bool derived = _charging && bodyPath && battery.VoltageMv >= ChargeSaturationMv;
+                bool valid = battery.Percent >= 0 && battery.Percent <= 100;
+                bool trusted = valid && !derived;
+                _isDongleChannel = res.IsDongle;
+
+                if (trusted)
                 {
                     _percent = battery.Percent;
                     _preChargePercent = battery.Percent;
+                    _preChargeTime = DateTime.Now;
+                    _chargingValueLive = _charging;
+                    RememberPercent(battery.Percent);
+                    if (_charging && !wasCharging)
+                        Log.Write("充电中读到未饱和读数: " + battery.Percent + "%  电压=" +
+                                  battery.VoltageMv + "mV（采用为实时电量）");
+                }
+                else
+                {
+                    // 充电端电压派生值：不采用，保持充电前的真实读数
+                    _chargingValueLive = false;
+                    if (_percent < 0)
+                    {
+                        _percent = _preChargePercent;
+                        Log.Write("采用充电前读数: " + _percent + "%（设备此时上报 " + battery.Percent +
+                                  "%/" + battery.VoltageMv + "mV，是充电端电压派生值，不采用）");
+                    }
                 }
 
                 _lastKnownPercent = _percent;
@@ -641,10 +756,21 @@ namespace AtkTray
                 if (_percent < 0)
                 {
                     _tray.Icon = BatteryIcon.Get(0, _charging, false);
-                    _tray.Text = Truncate(name + ": " + (_charging ? "充电中（电量未知）" : "电量未知"), 63);
-                    _statusItem.Text = "状态：" + name +
-                                       (_charging ? " · 充电中 · 充电期间设备报的百分比不可信，拔线后自动刷新真实电量"
-                                                   : " · 电量未知");
+                    if (_charging)
+                    {
+                        // 宁可不显示数字，也不用"电量未知"糊弄用户；
+                        // 一旦拔线（恢复供电状态）就会自动刷新成真实电量。
+                        _tray.Text = Truncate(name + ": 充电中", 63);
+                        _statusItem.Text = "状态：" + name +
+                                           " · 充电中 · 尚未记录到插线前的电量，拔线后自动刷新真实电量";
+                        Log.Write("充电中但无可用读数：设备上报 " + battery.Percent + "%/" +
+                                  battery.VoltageMv + "mV 属充电端电压派生值，且本机没有插线前的历史读数");
+                    }
+                    else
+                    {
+                        _tray.Text = Truncate(name + ": 电量未知", 63);
+                        _statusItem.Text = "状态：" + name + " · 电量未知";
+                    }
                     return;
                 }
 
@@ -660,7 +786,7 @@ namespace AtkTray
                                       (dataStale ? "（数据较旧）" : ""), 63);
 
                 string detail = name + " · " + _percent + "%";
-                if (_charging) detail += " · 充电中（电量为充电前读数）";
+                if (_charging) detail += _chargingValueLive ? " · 充电中（实时电量）" : " · 充电中（显示充电前读数）";
                 if (res.Wired || res.Direct) detail += " · USB-C 直连";
                 else if (chargingByUsb) detail += " · USB-C 供电已接入";
                 else if (!online) detail += " · 鼠标离线";
@@ -679,8 +805,9 @@ namespace AtkTray
                 if (wasCharging != _charging)
                 {
                     Log.Write("充电状态变化: " + (_charging ? "充电中" : "已停止充电") +
-                              (_charging ? "（设备此时上报 " + battery.Percent +
-                                           "%，是充电端电压派生值，不采用；显示充电前读数 " + _percent + "%）" : ""));
+                              (_charging ? "（设备此时上报 " + battery.Percent + "%" +
+                                           (trusted ? "，电压未饱和，采用为实时电量"
+                                                    : "%，是充电端电压派生值，不采用；显示充电前读数 " + _percent + "%") + "）" : ""));
                     if (_charging)
                         _tray.ShowBalloonTip(3000, "ATK 鼠标", "检测到充电中，当前电量 " + _percent + "%。", ToolTipIcon.Info);
                 }

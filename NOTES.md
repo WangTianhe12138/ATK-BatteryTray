@@ -575,6 +575,110 @@ USB\VID_373B&PID_1014  'ATK F1 PRO'          ← 鼠标本体
 - 鼠标充电时处于**休眠**状态、不响应查询，之前那个 95% 是它醒来瞬间**主动推送**的一帧；
   所以推送路径（`ApplyPush`）和查询路径（`Apply`）都要做同样的"充电期不采信"处理。
 
+### 4.12 充电期不再显示"电量未知" —— 可信度判据 + 跨重启持久化（2026-12-25）
+
+**问题**：4.11 的修法只在**非充电分支**写 `_preChargePercent`，于是
+"程序启动时鼠标已经在充电"这一种情况，`_preChargePercent = -1` → 托盘显示
+`充电中（电量未知）`。用户反馈："显示个电量未知也太搞笑了吧"。
+
+**根因拆成两条**（缺一不可）：
+
+| 通道 | 充电期上报的是什么 | 可信吗 |
+|---|---|---|
+| 鼠标本体 (USB-C 直连) | **充电端电压派生值**（4.2V 附近饱和 → 95%/100%） | 否 |
+| 2.4G 接收器 | 鼠标经无线链路上报的电池 SOC | 是 |
+
+所以可信度判据统一成一条（`Program.Apply` / `ApplyPush`）：
+
+```
+derived  = 充电中 && 走本体通道 && 电压 >= 4150mV
+trusted  = 百分比合法(0..100) && !derived
+```
+- 本体通道上电压没饱和（刚插上那一下仍是 3904mV）→ 仍按真实读数采用；
+- 本体通道上电压已饱和 → 派生值，不采用，沿用充电前读数；
+- 接收器通道 → 直接采用（无线链路的 SOC 与充电端电压无关）。
+
+**"充电前读数"从哪来**（三层兜底，按优先级）：
+1. **充电状态翻转那一帧**：`wasCharging == false → true` 且这一帧电压未饱和时，
+   它就是真实的充电前电量（实测 14:06:37 那帧 55% / 3904mV 仍是真的，3 分钟后才饱和）；
+2. **内存缓存** `Program._preChargePercent`；
+3. **落盘持久化** `settings.ini` 的 `LastPercent` / `LastPercentTime` ——
+   只有**可信**读数才会写盘（`RememberPercent`），所以这个值永远是真实剩余电量，
+   拔线一次、程序重启后都还在。
+
+于是"充电中启动程序"不再无话可说：托盘显示 `55% 充电中`（或实际值），
+而不是"电量未知"。真的一无所知时（刚装上、还没记录过）显示 `充电中`（不带数字），
+也不写"未知"两个字。
+
+**顺带把"鼠标已休眠读不到数据"的分支也改了**：以前直接 `充电中（电量未知）`，
+现在同样回落到充电前读数。
+
+**日志可核对**：
+```
+[18:09:29] 采用充电前读数: -1%（设备此时上报 100%/4197mV，是充电端电压派生值，不采用）
+[18:09:29] 充电中但无可用读数：设备上报 100%/4197mV 属充电端电压派生值，且本机没有插线前的历史读数
+```
+
+### 4.13 0xFF06 新协议通道：已探明的物理参数（2026-12-25）
+
+**枚举**（鼠标本体 PID_1014，插着 USB-C 时）：
+
+| usagePage | usage | in | out | feat | 说明 |
+|---|---|---|---|---|---|
+| 0xFF02 | 0x0002 | 17 | 17 | 0 | Compx 数据通道（本体也在用） |
+| 0xFF03 | 0x0000 | 8 | 0 | 0 | 事件上报（只进不出） |
+| 0xFF04 | 0x0002 | 0 | 0 | 8 | 厂商前端认这条（feature report） |
+| 0xFF05 | 0x0000 | 8 | 0 | 0 | 事件上报；厂商的 BITMOUSE 提供方认这条 |
+| 0xFF06 | 0x0002 | **49** | **49** | 0 | 新协议通道（本项目要逆的那条） |
+
+**已确定的物理参数**：
+- `HidP_GetCaps` 报的 49 字节是**含 Report ID 字节**的长度（0xFF02 那条已验证：
+  实际写 1 字节 ID + 16 字节载荷，读回来也以 `0x08` 开头）。
+  → 0xFF06 的**载荷是 48 字节**；
+- **Report ID = 9**（`src/Ff06Probe.cs` 的 `ids` 模式扫出来的）：
+  0..40 逐个试，**只有 9 写成功**（49 字节全写），其余报
+  `ERROR_INVALID_PARAMETER(87)`；少数几个报 `ERROR_INVALID_FUNCTION(1)`，
+  说明那些 ID 在描述符里存在但本集合没有对应方向的报告。
+
+**厂商 JS 里没有 0xFF06 的任何痕迹**：
+`useRemoteConfig-DYQXy-Fo.js` 全文出现 `65286`(0xFF06) **0 次**；
+厂商那套"新协议"（基类 `H`，`SIZE=63`、`baseOffset=7`、`cmdCode` 114/115，
+命令号 `GetBatteryLevel=7` / `MouseCidMid=74` / `GetChargeRemainingTime=174`）
+挂在 **BITMOUSE 提供方、usagePage 0xFF05** 下 —— 而我们这只 F1 Pro 的
+0xFF05 只有 8 字节输入、没有输出，命令发不进去。
+⇒ **0xFF06 是厂商当前前端完全没用的通道，必须自己逆。**
+
+**试过的假设与结果**：
+- 把厂商 `H` 帧头（校验和/cmdCode/paramLen/cmdSn/target/commandId/cmdLen + baseOffset=7）
+  按 48 字节截短，枚举 cmdCode{114,115,113,0} × commandId{7,74,137,174,173,35}
+  × 两种校验和（`sum(bytes[1..])&255` 与 Compx 式的 `85-sum`）共 51 种组合，
+  **设备一个字节都没回**（`src/Ff06Probe.cs` 的 `probe` 模式）→
+  0xFF06 不是厂商那套 63 字节帧（长度、命令空间都不一样）。
+
+**Compx（0xFF02）里根本没有充电相关命令**：厂商 compx 命令枚举一共就
+`GetWirelessMouseOnline=3 / GetBatteryLevel=4 / ... / ReportMouseStatus=10 /
+GetMouseCIDMID=16 / GetMouseVersion=18 / GetDongleVersion=29`，
+**没有** GetChargeRemainingTime 之类的命令 ——
+所以"充电剩余时间"只能从 0xFF06 这类新协议拿。
+
+**下一步（已验证可行/待办）**：
+1. ✅ 拿到 Report ID（9）与载荷长度（48）—— 已完成；
+2. ⬜ 取 USB 配置描述符里的 **HID 报告描述符**：
+   Windows 的 `hid.dll` 里**没有** `HidD_GetReportDescriptor`（实测报
+   "找不到入口点"），WinUSB 也不行（设备绑的是 hidclass，`WinUsb_Initialize`
+   返回 ERROR_INVALID_HANDLE）。可行路径是走 **USB 设备节点的 IOCTL**
+   （`IOCTL_USB_GET_NODE_INFORMATION` + `IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION`）
+   或直接解析 `HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_373B&PID_1014`
+   的配置描述符（报告描述符就内嵌在配置描述符里，类型 0x22）；
+   `src/UsbDescDump.cs` 已经把 USB 节点路径、设备枚举、IOCTL、描述符解析都写好了，
+   卡在 USB 节点句柄的 ConnectionId 上（`IOCTL_USB_GET_NODE_INFORMATION`
+   返回的节点信息全是 0，需要换 hub 侧连接号）；
+3. ⬜ 用 0xFF03 / 0xFF05 那两条 8 字节"事件通道"抓**已知明文**
+   （休眠/唤醒、DPI 切换、profile 切换），先确认字节序与校验和算法，
+   再套到 0xFF06 的 48 字节帧上；
+4. ⬜ 用 0xFF06 问 `GetBatteryLevel` / `GetChargeRemainingTime`，
+   与 0xFF02 的读数**交叉验证**（0xFF02 在充电期是假的，0xFF06 若给真值即成功）。
+
 ## 5. 目录结构
 
 ```
@@ -589,6 +693,10 @@ F:\workspace\atk-tray\
 ├─ src\AtkQuery.cs       命令行调试工具
 ├─ src\RawProbe.cs      原始报文抓包器（dump 每份 report 的完整长度与十六进制，
 │                       用于查"未匹配回帧"这类协议疑点，见 4.10）
+├─ src\Ff06Probe.cs     0xFF06 新协议探针（desc/ids/listen/probe 四种模式，
+│                       ids 模式已扫出 Report ID = 9，见 4.13）
+├─ src\UsbDescDump.cs   USB HID 报告描述符导出器（取配置描述符里的 0x22 报告描述符，
+│                       Windows 没有 HidD_GetReportDescriptor，只能走 USB 节点，见 4.13）
 ├─ src\IconPreview.cs    图标预览渲染工具
 ├─ src\ChargeWatch.cs    充电状态监测（双通道并行：0xFF02 + 0xFF04 各开一条）
 ├─ src\DeviceWatch.cs    设备插拔监视
@@ -630,9 +738,13 @@ F:\workspace\atk-tray\
       鼠标醒来才补发），协议实现与厂商完全一致，**不是协议 bug**，见 4.10
 - [x] **查清"插上充电线电量瞬间跳 95%"**：鼠标本体通道的 cmd4 电量字节是充电端电压
       派生值，不跟随真实容量；充电期间改为沿用充电前读数，并让接收器通道优先，见 4.11
+- [x] **消灭"充电中（电量未知）"**：可信度判据改成"充电中 + 本体通道 + 电压已饱和才丢弃"，
+      充电前读数跨重启持久化到 `settings.ini` 的 `LastPercent`，见 4.12
+- [x] **探明 0xFF06 的物理参数**：Report ID = 9、载荷 48 字节；厂商前端完全没用这条通道，
+      且厂商那套 63 字节 H 帧在 48 字节载荷下设备不认，见 4.13
 - [ ] （1.2 候选）给 cmd16 补一个"迟到回包"分支，把日志里的"未匹配回帧"噪音消掉
-- [ ] （1.2 候选）实现鼠标本体的 49 字节新协议通道（0xFF06 / 厂商 H 帧），
-      拿官方充电状态、剩余充电时间、累计里程与点击，见 4.11
+- [ ] （1.2 候选）实现鼠标本体的 49 字节新协议通道（0xFF06），
+      拿官方充电状态、剩余充电时间、累计里程与点击，见 4.13
 - [ ] （可选）实现 N 枚举的 `GetBatteryChargingStatus=15`（63 字节 `H` 帧传输层），
       可拿到官方语义的正向充电标志，还能额外拿到"剩余充电时间"。
 - [ ] （可选）实现 H 帧的 `GetMouseInfo`：一次拿到 cid/mid + 电池 + **累计里程/累计点击**，
