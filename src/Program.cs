@@ -529,8 +529,8 @@ namespace AtkTray
                     if (_percent < 0)
                     {
                         _percent = _preChargePercent;
-                        Log.Write("推送采用充电前读数: " + _percent + "%（设备上报 " + b.Percent +
-                                  "%/" + b.VoltageMv + "mV，充电端电压派生值，不采用）");
+                        Log.Write("推送采用充电前读数: " + (_percent >= 0 ? _percent + "%" : "（本机还没有插线前的历史读数）") +
+                                  "（设备上报 " + b.Percent + "%/" + b.VoltageMv + "mV，充电端电压派生值，不采用）");
                     }
                 }
 
@@ -743,7 +743,8 @@ namespace AtkTray
                     if (_percent < 0)
                     {
                         _percent = _preChargePercent;
-                        Log.Write("采用充电前读数: " + _percent + "%（设备此时上报 " + battery.Percent +
+                        Log.Write("采用充电前读数: " + (_percent >= 0 ? _percent + "%" : "（本机还没有插线前的历史读数）") +
+                                  "（设备此时上报 " + battery.Percent +
                                   "%/" + battery.VoltageMv + "mV，是充电端电压派生值，不采用）");
                     }
                 }
