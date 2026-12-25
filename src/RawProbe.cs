@@ -74,7 +74,8 @@ static class RawProbe
 
     static int Main(string[] args)
     {
-        int minutes = args.Length > 0 ? int.Parse(args[0]) : 10;
+        // minutes 可以带小数（0.3 = 18 秒），方便做短时验证
+        double minutes = args.Length > 0 ? double.Parse(args[0].Replace(',', '.')) : 10;
         LogPath = args.Length > 2 ? args[2]
                                   : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rawprobe.log");
         if (File.Exists(LogPath)) File.Delete(LogPath);
@@ -157,6 +158,18 @@ static class RawProbe
                     Array.Copy(buf, rep, read);
                     Log(DateTime.Now.ToString("HH:mm:ss.fff") + "  [" + c.Label + "]  len=" +
                         read.ToString().PadLeft(3) + "  R" + rep[0].ToString("x2") + "  " + Hex(rep, (int)read));
+                    // cmd4 (GetBatteryLevel) 的回帧直接解析出百分比/充电标志/电压，
+                    // 便于对比"接收器通道"与"鼠标本体通道"在充电期给出的值
+                    if (rep.Length >= 11 && rep[1] == AtkDongle.CMD_GET_BATTERY_LEVEL && rep[2] == 0)
+                    {
+                        int pct = rep[6];
+                        int chg = rep[7];
+                        int mv = (rep[8] << 8) | rep[9];
+                        Log(DateTime.Now.ToString("HH:mm:ss.fff") + "  >>> 解析: " + c.Label +
+                            "  电量=" + pct + "%  充电标志=" + chg +
+                            "  电压=" + mv + "mV" +
+                            (mv >= 4150 ? "  [电压≥4150mV：充电期走本体通道时属充电端电压派生值；非充电时是满电的真实电压]" : ""));
+                    }
                 }
             });
             reader.IsBackground = true;
