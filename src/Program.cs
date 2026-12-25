@@ -114,6 +114,8 @@ namespace AtkTray
         PollResult _pendingResult;
         int _percent = -1;
         bool _charging;
+        /// <summary>最近一次"非充电状态下"读到的电量（充电期间设备报的百分比不可信，见 Apply()）</summary>
+        int _preChargePercent = -1;
         bool _online;
         bool _lowNotified;
         string _modelName = "";
@@ -141,6 +143,8 @@ namespace AtkTray
             public int Cid, Mid;
             public bool ReceiverPresent;
             public bool Direct;
+            /// <summary>当前通道连的是 2.4G 接收器（电量权威）还是鼠标本体</summary>
+            public bool IsDongle;
             /// <summary>鼠标是否以 USB-C 直连模式枚举出来（= 正在充电）</summary>
             public bool Wired;
             /// <summary>是否存在"USB 已插入但读不到描述符"的节点（charge-only 线接鼠标时会出现）</summary>
@@ -261,7 +265,7 @@ namespace AtkTray
                                 Interlocked.Exchange(ref _pushedOnline, online ? 1 : 0);
                             };
                             _devicesSig = AtkDongle.DevicesSignature();
-                            Log.Write("已连接" + (_dongle.IsDirectMouse ? "鼠标本体(USB-C 直连)" : "2.4G 接收器") +
+                            Log.Write("已连接" + (_dongle.IsDongle ? "2.4G 接收器" : "鼠标本体(USB-C 直连)") +
                                      ": " + _dongle.Device.Product);
                             if (!_wasConnected)
                             {
@@ -309,6 +313,7 @@ namespace AtkTray
                     {
                         res.ReceiverPresent = true;
                         res.Direct = _dongle.IsDirectMouse;
+                        res.IsDongle = _dongle.IsDongle;
                         res.Battery = _dongle.GetBatteryCached();
                         _dongle.GetMouseOnline(out res.Status, out res.Rf);
                         res.Online = res.Status == 1;
@@ -326,8 +331,9 @@ namespace AtkTray
                             if (_dongle != null)
                             {
                                 _dongle.Log += delegate(string s) { Log.Write(s); };
-                                Log.Write("重连成功: " + (_dongle.IsDirectMouse ? "鼠标本体(USB-C 直连)" : "2.4G 接收器"));
+                                Log.Write("重连成功: " + (_dongle.IsDongle ? "2.4G 接收器" : "鼠标本体(USB-C 直连)"));
                                 res.Direct = _dongle.IsDirectMouse;
+                                res.IsDongle = _dongle.IsDongle;
                                 res.Battery = _dongle.GetBatteryCached();
                                 _dongle.GetMouseOnline(out res.Status, out res.Rf);
                                 res.Online = res.Status == 1;
@@ -435,12 +441,23 @@ namespace AtkTray
                 bool wasCharging = _charging;
                 int oldPercent = _percent;
 
-                _percent = b.Percent;
                 // 充电判据与 Apply() 保持一致：设备自报的充电位 OR 鼠标处于 USB-C 直连模式
                 // OR 出现"USB 已插入读不到描述符"节点（charge-only 线）—— 此时 b.Ok 已是 true，
                 // 即鼠标在 2.4G 上确实有响应，两个条件组合才判充电。
                 _charging = b.Charging || _wiredPresent || _usbFailedPresent;
-                _lastKnownPercent = b.Percent;
+
+                // 同 Apply()：充电期间的百分比是充电端电压派生值，不采用，保留充电前读数。
+                if (_charging)
+                {
+                    if (_percent < 0 && _preChargePercent >= 0) _percent = _preChargePercent;
+                }
+                else
+                {
+                    _percent = b.Percent;
+                    _preChargePercent = b.Percent;
+                }
+
+                _lastKnownPercent = _percent;
                 _lastKnownTime = DateTime.Now;
 
                 string name = Settings.DeviceLabel.Length > 0 ? Settings.DeviceLabel
@@ -450,7 +467,7 @@ namespace AtkTray
                 _tray.Text = Truncate(name + ": " + _percent + "%" + (_charging ? " 充电中" : ""), 63);
 
                 string detail = name + " · " + _percent + "%";
-                if (_charging) detail += " · 充电中";
+                if (_charging) detail += " · 充电中（电量为充电前读数）";
                 _statusItem.Text = "状态：" + detail;
 
                 if (wasCharging != _charging)
@@ -556,13 +573,24 @@ namespace AtkTray
                         _tray.Icon = BatteryIcon.Get(_percent, _charging, false);
                         string stale = "（" + ((DateTime.Now - _lastKnownTime).TotalMinutes < 1
                                             ? "刚刚" : ((int)(DateTime.Now - _lastKnownTime).TotalMinutes) + " 分钟前") + "）";
-                        _tray.Text = Truncate(name + ": " + _percent + "%", 63);
+                        _tray.Text = Truncate(name + ": " + _percent + "%" + (_charging ? " 充电中" : ""), 63);
                         _statusItem.Text = "状态：" + name + " · " + _percent + "%" +
+                                           (_charging ? " · 充电中（电量为充电前读数）" : "") +
                                            (res.Direct ? " · USB-C 直连" : " · 鼠标休眠中，数据" + stale);
                         return;
                     }
 
                     _percent = -1;
+                    // 插着 USB-C（正在充电）时读不到电量 ≠ 鼠标离线，别报"离线"
+                    bool wiredNow = res.Wired || res.UsbFailed || _wiredPresent || _usbFailedPresent;
+                    if (wiredNow)
+                    {
+                        _charging = true;
+                        _tray.Icon = BatteryIcon.Get(0, true, false);
+                        _tray.Text = Truncate(name + ": 充电中（电量未知）", 63);
+                        _statusItem.Text = "状态：" + name + " · 充电中 · 充电期间设备报的百分比不可信，拔线后自动刷新真实电量";
+                        return;
+                    }
                     _tray.Icon = BatteryIcon.Get(0, false, true);
                     if (res.Direct)
                     {
@@ -577,20 +605,48 @@ namespace AtkTray
                     return;
                 }
 
-                _lastKnownPercent = battery.Percent;
-                _lastKnownTime = DateTime.Now;
-
                 bool wasCharging = _charging;
                 int oldPercent = _percent;
-                _percent = battery.Percent;
+
                 // 充电判据（可信度从高到低）：
-                //   1) 设备自己报的充电位 —— 实测恒为 0，保留以防将来固件上报
+                //   1) 设备自己报的充电位 —— 接收器上恒为 0，但**鼠标本体通道上是准的**
+                //      （2026-12-25 实测：本体充电时 frame[6]=1，接收器上永远 0）
                 //   2) 鼠标以 USB-C 有线模式枚举出来（插的是带数据线芯的线）
                 //   3) 出现"USB 已插入但读不到描述符"的节点（charge-only 线）
                 //      且鼠标在 2.4G 上有响应（battery.Ok）—— 两者组合才判充电，避免其它坏设备误报
                 bool chargingByUsb = res.UsbFailed && battery.Ok;
                 _charging = battery.Charging || res.Wired || chargingByUsb;
+
+                // 充电期间设备报的"百分比"不是剩余容量（2026-12-25 实测）：
+                //   插上 USB-C 后 3 分钟就从 55% 跳到 95%，并一直冻在 95%（40 分钟不动）；
+                //   鼠标满电时（本体通道 4.23V、接收器 4.18V 报 100%）本体通道仍报 95%。
+                // 那是**充电端电压派生值** —— 插上瞬间端子电压就被充到 4.2V 附近，读数直接饱和。
+                // 所以充电中不采用设备报的百分比，保留"充电前最后一次真实读数"，
+                // 免得托盘显示"瞬间充满"。
+                if (_charging)
+                {
+                    if (_percent < 0 && _preChargePercent >= 0) _percent = _preChargePercent;
+                }
+                else
+                {
+                    _percent = battery.Percent;
+                    _preChargePercent = battery.Percent;
+                }
+
+                _lastKnownPercent = _percent;
+                _lastKnownTime = DateTime.Now;
                 _online = online;
+
+                // 设备在，但拿不到可信百分比（例如刚插上充电、还没有"充电前"的读数可沿用）
+                if (_percent < 0)
+                {
+                    _tray.Icon = BatteryIcon.Get(0, _charging, false);
+                    _tray.Text = Truncate(name + ": " + (_charging ? "充电中（电量未知）" : "电量未知"), 63);
+                    _statusItem.Text = "状态：" + name +
+                                       (_charging ? " · 充电中 · 充电期间设备报的百分比不可信，拔线后自动刷新真实电量"
+                                                   : " · 电量未知");
+                    return;
+                }
 
                 _tray.Icon = BatteryIcon.Get(_percent, _charging, false);
 
@@ -604,7 +660,7 @@ namespace AtkTray
                                       (dataStale ? "（数据较旧）" : ""), 63);
 
                 string detail = name + " · " + _percent + "%";
-                if (_charging) detail += " · 充电中";
+                if (_charging) detail += " · 充电中（电量为充电前读数）";
                 if (res.Wired || res.Direct) detail += " · USB-C 直连";
                 else if (chargingByUsb) detail += " · USB-C 供电已接入";
                 else if (!online) detail += " · 鼠标离线";
@@ -622,7 +678,9 @@ namespace AtkTray
 
                 if (wasCharging != _charging)
                 {
-                    Log.Write("充电状态变化: " + (_charging ? "充电中" : "已停止充电"));
+                    Log.Write("充电状态变化: " + (_charging ? "充电中" : "已停止充电") +
+                              (_charging ? "（设备此时上报 " + battery.Percent +
+                                           "%，是充电端电压派生值，不采用；显示充电前读数 " + _percent + "%）" : ""));
                     if (_charging)
                         _tray.ShowBalloonTip(3000, "ATK 鼠标", "检测到充电中，当前电量 " + _percent + "%。", ToolTipIcon.Info);
                 }

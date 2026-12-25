@@ -1,7 +1,8 @@
-// RawProbe.cs -- raw HID report dumper for the ATK Compx receiver channel.
-// Dumps EVERY report (full length + hex) so we can see whether the device
-// sends longer reports (e.g. the 63-byte "H" transport) that the tray app
-// truncates to 16 bytes.
+// RawProbe.cs -- raw HID report dumper for the ATK Compx channels.
+//
+// Opens EVERY Compx command channel it can find (usagePage 0xFF02 = 2.4G
+// receiver, 0xFF04 = mouse body over USB-C) and dumps the full length + hex
+// of every report, so two channels can be compared byte by byte.
 //
 // Usage:  RawProbe.exe [minutes] [cmd1,cmd2,...] [logPath]
 //   minutes  how long to listen (default 10)
@@ -9,9 +10,8 @@
 //            (default: 4,3,16,18 = battery / online / cid-mid / version)
 //   logPath  where to write the log (default: rawprobe.log next to this exe)
 //
-// NOTE: it opens the receiver with FILE_SHARE_READ|WRITE, but two readers
-// still compete for the same reports -- stop the tray app while probing,
-// otherwise queries will steal each other's answers.
+// NOTE: two readers still compete for the same reports -- stop the tray app
+// while probing, otherwise queries steal each other's answers.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -63,13 +63,42 @@ static class RawProbe
         return sb.ToString();
     }
 
+    class Channel
+    {
+        public string Label;
+        public string Path;
+        public Microsoft.Win32.SafeHandles.SafeFileHandle Read;
+        public Microsoft.Win32.SafeHandles.SafeFileHandle Write;
+        public bool CanQuery;
+    }
+
     static int Main(string[] args)
     {
         int minutes = args.Length > 0 ? int.Parse(args[0]) : 10;
-        // log path: 3rd arg, or "rawprobe.log" next to this exe
         LogPath = args.Length > 2 ? args[2]
                                   : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rawprobe.log");
         if (File.Exists(LogPath)) File.Delete(LogPath);
+
+        byte[] cmds;
+        if (args.Length > 1 && args[1].Length > 0)
+        {
+            List<byte> list = new List<byte>();
+            foreach (string s in args[1].Split(','))
+            {
+                int v;
+                if (int.TryParse(s.Trim(), out v)) list.Add((byte)v);
+            }
+            cmds = list.ToArray();
+        }
+        else
+        {
+            cmds = new byte[] {
+                AtkDongle.CMD_GET_BATTERY_LEVEL,
+                AtkDongle.CMD_GET_WIRELESS_MOUSE_ONLINE,
+                AtkDongle.CMD_GET_MOUSE_CID_MID,
+                AtkDongle.CMD_GET_MOUSE_VERSION
+            };
+        }
 
         Log("== probe start " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ==");
         foreach (AtkDeviceInfo d in AtkDongle.EnumerateAll())
@@ -78,74 +107,68 @@ static class RawProbe
                 d.Pid, d.UsagePage, d.Usage, d.InLen, d.OutLen, d.FeatLen, d.Product));
         }
 
-        string path = null;
+        List<Channel> channels = new List<Channel>();
         foreach (AtkDeviceInfo d in AtkDongle.EnumerateAll())
         {
-            if (d.UsagePage == AtkDongle.COMPX_USAGE_PAGE && d.Usage == AtkDongle.COMPX_USAGE
-                && d.InLen >= 17 && d.OutLen >= 17) { path = d.Path; break; }
-        }
-        if (path == null) { Log("NO CHANNEL FOUND"); return 1; }
-        Log("channel path = " + path);
+            // Compx 命令通道：0xFF02 = 2.4G 接收器（17 字节）
+            //                   0xFF04 = 鼠标本体（老协议）
+            //                   0xFF06 = 鼠标本体（新协议，49 字节收发）
+            bool isCompx = (d.UsagePage == AtkDongle.COMPX_USAGE_PAGE
+                            || d.UsagePage == AtkDongle.COMPX_MOUSE_USAGE_PAGE
+                            || d.UsagePage == 0xFF06)
+                           && d.Usage == AtkDongle.COMPX_USAGE && d.InLen >= 17 && d.OutLen >= 17;
+            if (!isCompx) continue;
 
-        var hRead = CreateFile(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-        if (hRead.IsInvalid) { Log("open read failed err=" + Marshal.GetLastWin32Error()); return 1; }
-        var hWrite = CreateFile(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-        Log("write handle = " + (hWrite.IsInvalid ? "INVALID" : "ok"));
+            Channel ch = new Channel();
+            ch.Label = "page0x" + d.UsagePage.ToString("x4") + " '" + d.Product + "'";
+            // 只在老 Compx 通道上发查询；其它协议层只被动监听
+            ch.CanQuery = (d.UsagePage == AtkDongle.COMPX_USAGE_PAGE);
+            ch.Path = d.Path;
+            ch.Read = CreateFile(d.Path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            ch.Write = CreateFile(d.Path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (ch.Read.IsInvalid) { Log("open read failed " + ch.Label + " err=" + Marshal.GetLastWin32Error()); continue; }
+            Log("channel " + ch.Label + "  write=" + (ch.Write.IsInvalid ? "INVALID" : "ok"));
+            channels.Add(ch);
+        }
+
+        if (channels.Count == 0) { Log("NO COMPX CHANNEL FOUND"); return 1; }
 
         bool running = true;
-        Thread reader = new Thread(delegate()
+        foreach (Channel ch in channels)
         {
-            byte[] buf = new byte[128];
-            while (running)
+            Channel c = ch;
+            Thread reader = new Thread(delegate()
             {
-                uint read = 0;
-                try
+                byte[] buf = new byte[128];
+                while (running)
                 {
-                    if (!ReadFile(hRead, buf, (uint)buf.Length, out read, IntPtr.Zero))
+                    uint read = 0;
+                    try
                     {
-                        Log("read failed err=" + Marshal.GetLastWin32Error());
-                        break;
+                        if (!ReadFile(c.Read, buf, (uint)buf.Length, out read, IntPtr.Zero))
+                        {
+                            Log(c.Label + "  read failed err=" + Marshal.GetLastWin32Error());
+                            break;
+                        }
                     }
+                    catch { break; }
+                    if (read < 2) continue;
+                    byte[] rep = new byte[read];
+                    Array.Copy(buf, rep, read);
+                    Log(DateTime.Now.ToString("HH:mm:ss.fff") + "  [" + c.Label + "]  len=" +
+                        read.ToString().PadLeft(3) + "  R" + rep[0].ToString("x2") + "  " + Hex(rep, (int)read));
                 }
-                catch { break; }
-                if (read < 2) continue;
-                byte[] rep = new byte[read];
-                Array.Copy(buf, rep, read);
-                string stamp = DateTime.Now.ToString("HH:mm:ss.fff");
-                string tag = rep[0] == AtkDongle.COMPX_REPORT_ID ? "R" + rep[0].ToString("x2") : "R" + rep[0].ToString("x2");
-                Log(stamp + "  len=" + read.ToString().PadLeft(3) + "  " + tag + "  " + Hex(rep, (int)read));
-            }
-        });
-        reader.IsBackground = true;
-        reader.Start();
+            });
+            reader.IsBackground = true;
+            reader.Start();
+        }
 
-        // query thread: send the same commands the tray app sends, so we can
-        // compare matched responses against unsolicited pushes
-        Thread querier = new Thread(delegate()
+        DateTime end = DateTime.Now.AddMinutes(minutes);
+        while (DateTime.Now < end)
         {
-            byte[] cmds;
-            if (args.Length > 1 && args[1].Length > 0)
+            foreach (Channel ch in channels)
             {
-                List<byte> list = new List<byte>();
-                foreach (string s in args[1].Split(','))
-                {
-                    int v;
-                    if (int.TryParse(s.Trim(), out v)) list.Add((byte)v);
-                }
-                cmds = list.ToArray();
-            }
-            else
-            {
-                cmds = new byte[] {
-                    AtkDongle.CMD_GET_BATTERY_LEVEL,
-                    AtkDongle.CMD_GET_WIRELESS_MOUSE_ONLINE,
-                    AtkDongle.CMD_GET_MOUSE_CID_MID,
-                    AtkDongle.CMD_GET_MOUSE_VERSION
-                };
-            }
-            DateTime end = DateTime.Now.AddMinutes(minutes);
-            while (DateTime.Now < end)
-            {
+                if (ch.Write.IsInvalid || !ch.CanQuery) continue;
                 foreach (byte c in cmds)
                 {
                     if (DateTime.Now >= end) break;
@@ -154,17 +177,15 @@ static class RawProbe
                     packet[0] = AtkDongle.COMPX_REPORT_ID;
                     Array.Copy(frame, 0, packet, 1, AtkDongle.FRAME_SIZE);
                     uint w = 0;
-                    bool ok = WriteFile(hWrite, packet, (uint)packet.Length, out w, IntPtr.Zero);
-                    Log(DateTime.Now.ToString("HH:mm:ss.fff") + "  >>> TX cmd=" + c + " ok=" + ok + " raw=" + Hex(packet, packet.Length));
-                    Thread.Sleep(1200);
+                    bool ok = WriteFile(ch.Write, packet, (uint)packet.Length, out w, IntPtr.Zero);
+                    Log(DateTime.Now.ToString("HH:mm:ss.fff") + "  [" + ch.Label + "]  >>> TX cmd=" + c +
+                        " ok=" + ok + " raw=" + Hex(packet, packet.Length));
+                    Thread.Sleep(900);
                 }
-                Thread.Sleep(8000);
             }
-        });
-        querier.IsBackground = true;
-        querier.Start();
+            Thread.Sleep(3000);
+        }
 
-        Thread.Sleep(minutes * 60 * 1000);
         running = false;
         Log("== probe end " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ==");
         return 0;

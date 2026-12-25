@@ -178,7 +178,26 @@ namespace AtkTray
             remove { LogHandler -= value; }
         }
 
-        AtkDongle(AtkDeviceInfo dev) { Device = dev; }
+        AtkDongle(AtkDeviceInfo dev)
+        {
+            Device = dev;
+            IsDongle = dev != null && dev.Product != null &&
+                       dev.Product.IndexOf("dongle", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// 当前通道连的是 2.4G 接收器，还是鼠标本体（插 USB-C 时以独立设备枚举）。
+        /// </summary>
+        /// <remarks>
+        /// 判别依据：接收器的产品名里带 "Dongle"（"ATK Mouse 1K Dongle"、
+        /// "Wireless mouse 8k dongle-U"…），鼠标本体则是型号名（"ATK F1 PRO"…）。
+        /// <para>
+        /// 为什么必须分清：2026-12-25 实测，鼠标本体也会枚举出一条自己的
+        /// usagePage=0xFF02 的 Compx 通道，但它 cmd4 的电量字节**不跟随真实容量**
+        /// （满电 4.23V 时仍报 95%，且 40 分钟不动），只有接收器给的才是真值。
+        /// </para>
+        /// </remarks>
+        public bool IsDongle { get; private set; }
 
         // ---------- 设备枚举 ----------
         public static List<AtkDeviceInfo> EnumerateAll()
@@ -310,7 +329,10 @@ namespace AtkTray
         /// <remarks>
         /// 优先使用鼠标本体通道 (usagePage=0xFF04)：鼠标插 USB-C 充电时会以独立设备枚举，
         /// 此时只有直连鼠标才能读到电量与充电状态。
-        /// 没有本体通道时回退到 2.4G 接收器通道 (usagePage=0xFF02)。
+        /// 没有本体通道时回退到 2.4G 接收器通道 (usagePage=0xFF02)；
+        /// <b>同一个 usagePage=0xFF02 上，接收器优先于鼠标本体</b> ——
+        /// 鼠标插着 USB-C 时它也会枚举出一条自己的 FF02 通道，但那条通道的电量字节
+        /// 不可信（2026-12-25 实测：满电时仍报 95%），详见 <see cref="IsDongle"/>。
         /// </remarks>
         public static AtkDongle Open()
         {
@@ -325,17 +347,19 @@ namespace AtkTray
                     dongle.Dispose();
                 }
             }
-            // 2) 回退到接收器
+            // 2) usagePage=0xFF02：接收器优先，鼠标本体留作兜底
+            AtkDongle fallback = null;
             foreach (AtkDeviceInfo d in EnumerateAll())
             {
-                if (d.UsagePage == COMPX_USAGE_PAGE && d.Usage == COMPX_USAGE && d.OutLen >= 17 && d.InLen >= 17)
-                {
-                    AtkDongle dongle = new AtkDongle(d);
-                    if (dongle.Connect()) return dongle;
-                    dongle.Dispose();
-                }
+                if (d.UsagePage != COMPX_USAGE_PAGE || d.Usage != COMPX_USAGE ||
+                    d.OutLen < 17 || d.InLen < 17) continue;
+                AtkDongle dongle = new AtkDongle(d);
+                if (!dongle.Connect()) { dongle.Dispose(); continue; }
+                if (dongle.IsDongle) return dongle;      // 2.4G 接收器：电量是权威值
+                if (fallback == null) fallback = dongle;  // 鼠标本体：先留着
+                else dongle.Dispose();
             }
-            return null;
+            return fallback;
         }
 
         /// <summary>当前连接的是鼠标本体(直连)还是 2.4G 接收器</summary>
@@ -365,10 +389,12 @@ namespace AtkTray
         /// <remarks>
         /// 实测依据（2026-11-20）：
         /// 插上带数据的 USB-C 线时鼠标会以 PID 1014 独立枚举成 USB 复合设备，
-        /// 同时电量从 95% 涨到 100%（约 1.25%/分钟）——即"插着 USB-C"就等于"正在充电"。
-        /// 而 Compx cmd4 回帧里的 frame[6] 在整个充电过程中恒为 0，**不能**当作充电标志
-        /// （官方真正用的是另一套命令 GetBatteryChargingStatus，走 63 字节 H 帧传输层）。
-        /// 所以这里用"是否以有线模式枚举"作为充电判据。
+        /// 即"插着 USB-C"就等于"正在充电"。
+        /// <para>
+        /// （2026-12-25 更正）这里曾写过"电量从 95% 涨到 100%，约 1.25%/分钟"，
+        /// 那是**误读**：那 95% 是充电端电压派生值，不是剩余容量 —— 详见 NOTES 4.11。
+        /// 真正的充电标志在鼠标本体通道的 frame[6]（充电时 =1），接收器上恒为 0。
+        /// </para>
         /// </remarks>
         public static bool IsWiredMousePresent()
         {
