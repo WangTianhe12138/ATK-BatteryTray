@@ -147,13 +147,14 @@ namespace AtkTray
         bool _isDongleChannel;
 
         /// <summary>
-        /// 充电端电压饱和阈值（mV），**只用于鼠标本体(USB-C)通道**。
-        /// 2026-12-25 实测：真实电量 55% 时电池电压约 3900mV；一旦插上 USB-C，
-        /// 鼠标本体通道改报"充电端电压"，3 分钟内就冲到 4200mV 以上并把百分比顶到 95%/100%。
-        /// 本体通道上充电中且电压 >= 该阈值的读数，都是充电端电压派生值，不可信。
-        /// （2.4G 接收器通道走无线链路，报的是真实 SOC，不受此阈值影响。）
+        /// 充电期间**鼠标本体(USB-C)通道**的百分比一律不可信。
+        /// 2026-12-25 首次实测：真实 55% 时本体通道插线 3 分钟内跳到 95%（充电端电压饱和）；
+        /// 2026-12-28 补充实测：真值 45%（接收器通道 3858mV）时，本体通道插线**第一帧**
+        /// 就报 55%（3913mV）—— 充电端子电压一被抬高，电压→百分比映射就跟着虚增。
+        /// 所以本体通道在充电中一律不采用其百分比，改用"充电前最后一次真实读数"。
+        /// （2.4G 接收器通道走无线链路，报的是真实 SOC，不受此影响。）
         /// </summary>
-        const int ChargeSaturationMv = 4150;
+        const int ChargeSaturationMv = 4150;   // 保留作日志参照：≥该电压即已明显被充到充电端电压
         bool _online;
         bool _lowNotified;
         string _modelName = "";
@@ -508,11 +509,11 @@ namespace AtkTray
                 // 即鼠标在 2.4G 上确实有响应，两个条件组合才判充电。
                 _charging = b.Charging || _wiredPresent || _usbFailedPresent;
 
-                // 同 Apply()：走鼠标本体通道时，充电期间的百分比可能是"充电端电压派生值"，
-                // 用电压是否饱和来判断可信度；不可信时保留充电前的真实读数。
-                // 走 2.4G 接收器通道时，报的是无线链路上的真实 SOC，直接采用。
+                // 同 Apply()：走鼠标本体通道时，充电期间的百分比是充电端电压派生值
+                // （2026-12-28 实测：真值 45% 时本体通道插线第一帧就报 55%），
+                // 一律不采用；走 2.4G 接收器通道时，报的是无线链路上的真实 SOC，直接采用。
                 bool bodyPath = !_isDongleChannel;
-                bool derived = _charging && bodyPath && b.VoltageMv >= ChargeSaturationMv;
+                bool derived = _charging && bodyPath;
                 bool valid = b.Percent >= 0 && b.Percent <= 100;
                 bool trusted = valid && !derived;
                 if (trusted)
@@ -711,16 +712,19 @@ namespace AtkTray
                 bool chargingByUsb = res.UsbFailed && battery.Ok;
                 _charging = battery.Charging || res.Wired || chargingByUsb;
 
-                // 充电期间设备报的"百分比"分两种情况，要区别对待（见 NOTES.md 4.11/4.12）：
+                // 充电期间设备报的"百分比"分两种情况，要区别对待（见 NOTES.md 4.11/4.14）：
                 //   A. 鼠标本体(USB-C 直连)通道：报的是**充电端电压派生值**，
                 //      插上瞬间端子电压就被充到 4.2V 附近，读数直接饱和
-                //      （实测 55% → 3 分钟内跳到 95% → 40 分钟不动），
-                //      所以这种读数不能采用，改用"充电前最后一次真实读数"。
+                //      （实测 55% → 3 分钟内跳到 95% → 40 分钟不动）；
+                //      **而且从插线的第一帧起就已经被抬高**：
+                //      2026-12-28 实测真值 45%（接收器通道 3858mV），
+                //      插线后本体通道立刻报 55%（3913mV）—— 充电端子电压抬高，
+                //      电压→百分比映射随之虚增。所以充电中本体通道的百分比**一律不采用**，
+                //      哪怕电压还没到 4150mV。
                 //   B. 2.4G 接收器通道：报的是鼠标经无线链路上报的电池 SOC，
                 //      与充电端电压无关，是真值，可以直接用（还会随充电真实上涨）。
-                // 判据：充电中 + 走本体通道 + 电压已饱和(>=4150mV) → 派生值，不采用。
                 bool bodyPath = !res.IsDongle;
-                bool derived = _charging && bodyPath && battery.VoltageMv >= ChargeSaturationMv;
+                bool derived = _charging && bodyPath;
                 bool valid = battery.Percent >= 0 && battery.Percent <= 100;
                 bool trusted = valid && !derived;
                 _isDongleChannel = res.IsDongle;
@@ -733,8 +737,8 @@ namespace AtkTray
                     _chargingValueLive = _charging;
                     RememberPercent(battery.Percent);
                     if (_charging && !wasCharging)
-                        Log.Write("充电中读到未饱和读数: " + battery.Percent + "%  电压=" +
-                                  battery.VoltageMv + "mV（采用为实时电量）");
+                        Log.Write("充电中读到可信读数（接收器通道的真实 SOC）: " + battery.Percent +
+                                  "%  电压=" + battery.VoltageMv + "mV");
                 }
                 else
                 {
@@ -744,8 +748,9 @@ namespace AtkTray
                     {
                         _percent = _preChargePercent;
                         Log.Write("采用充电前读数: " + (_percent >= 0 ? _percent + "%" : "（本机还没有插线前的历史读数）") +
-                                  "（设备此时上报 " + battery.Percent +
-                                  "%/" + battery.VoltageMv + "mV，是充电端电压派生值，不采用）");
+                                  "（本体通道此时上报 " + battery.Percent +
+                                  "%/" + battery.VoltageMv + "mV，是充电端电压派生值，不采用" +
+                                  (battery.VoltageMv >= ChargeSaturationMv ? "；电压已明显被充到充电端电压区间" : "") + "）");
                     }
                 }
 
@@ -807,8 +812,8 @@ namespace AtkTray
                 {
                     Log.Write("充电状态变化: " + (_charging ? "充电中" : "已停止充电") +
                               (_charging ? "（设备此时上报 " + battery.Percent + "%" +
-                                           (trusted ? "，电压未饱和，采用为实时电量"
-                                                    : "%，是充电端电压派生值，不采用；显示充电前读数 " + _percent + "%") + "）" : ""));
+                                           (trusted ? "，接收器通道的真实 SOC，采用为实时电量"
+                                                    : "，是充电端电压派生值，不采用；显示充电前读数 " + _percent + "%") + "）" : ""));
                     if (_charging)
                         _tray.ShowBalloonTip(3000, "ATK 鼠标", "检测到充电中，当前电量 " + _percent + "%。", ToolTipIcon.Info);
                 }
