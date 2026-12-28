@@ -118,64 +118,74 @@ static class Ff06Probe
         // 这些"已知明文"是反推 0xFF06 帧格式最好的素材。
         if (mode == "listen")
         {
-            // 先等设备出现（接收器/鼠标可能被拔插），最多等 waitSec 秒
+            // 设备集合会随插拔变化（鼠标插/拔 USB-C、接收器插/拔），
+            // 所以每 2 秒重新枚举一次，集合变了就关掉旧句柄重挂新的。
             int waitSec = args.Length > 2 ? int.Parse(args[2]) : 600;
+            DateTime listenEnd = DateTime.Now.AddSeconds(seconds);
             DateTime waitEnd = DateTime.Now.AddSeconds(waitSec);
-            while (DateTime.Now < waitEnd)
+            List<Channel> chans = new List<Channel>();
+            string sig = "";
+
+            while (DateTime.Now < listenEnd)
             {
-                bool has = false;
+                List<Channel> found = new List<Channel>();
+                StringBuilder sb = new StringBuilder();
                 foreach (AtkDeviceInfo d in AtkDongle.EnumerateAll())
-                    if (d.InLen > 0 && (d.UsagePage == 0xFF02 || d.UsagePage == 0xFF03 || d.UsagePage == 0xFF05))
-                    { has = true; break; }
-                if (has) { Log("检测到 ATK 通道，开始监听"); break; }
+                {
+                    if (d.InLen <= 0) continue;
+                    if (d.UsagePage != 0xFF02 && d.UsagePage != 0xFF03 &&
+                        d.UsagePage != 0xFF05 && d.UsagePage != 0xFF06) continue;
+                    Channel ch = new Channel();
+                    ch.Label = "pid0x" + d.Pid.ToString("x4") + " page0x" + d.UsagePage.ToString("x4") +
+                               " usage0x" + d.Usage.ToString("x4") + " in=" + d.InLen;
+                    ch.Read = CreateFile(d.Path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+                    if (ch.Read.IsInvalid) continue;
+                    sb.Append(ch.Label).Append(';');
+                    found.Add(ch);
+                }
+
+                string newSig = sb.ToString();
+                if (newSig != sig)
+                {
+                    sig = newSig;
+                    foreach (Channel old in chans) { try { old.Read.Close(); } catch { } }
+                    chans = found;
+                    Log("=== 通道集合变化，重挂: " + (sig.Length > 0 ? sig : "(无)"));
+                    foreach (Channel c in chans)
+                    {
+                        Channel cc = c;
+                        Thread t = new Thread(delegate()
+                        {
+                            byte[] buf = new byte[256];
+                            while (true)
+                            {
+                                uint got = 0;
+                                try
+                                {
+                                    if (!ReadFile(cc.Read, buf, (uint)buf.Length, out got, IntPtr.Zero)) break;
+                                }
+                                catch { break; }
+                                if (got < 2) continue;
+                                byte[] rep = new byte[got];
+                                Array.Copy(buf, rep, got);
+                                Log(DateTime.Now.ToString("HH:mm:ss.fff") + "  RX [" + cc.Label + "] len=" +
+                                    got.ToString().PadLeft(3) + "  " + Hex(rep, (int)got));
+                            }
+                        });
+                        t.IsBackground = true;
+                        t.Start();
+                    }
+                }
+                else
+                {
+                    foreach (Channel c in found) { try { c.Read.Close(); } catch { } }
+                }
+
+                if (sig.Length == 0 && DateTime.Now > waitEnd) { Log("等待超时，没有 ATK 通道"); break; }
                 Thread.Sleep(2000);
             }
-
-            List<Channel> chans = new List<Channel>();
-            foreach (AtkDeviceInfo d in devices)
-            {
-                if (d.InLen <= 0) continue;
-                Channel ch = new Channel();
-                ch.Label = "page0x" + d.UsagePage.ToString("x4") + " usage0x" + d.Usage.ToString("x4") +
-                           " in=" + d.InLen;
-                ch.Read = CreateFile(d.Path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-                if (ch.Read.IsInvalid) continue;
-                Log("listen " + ch.Label);
-                chans.Add(ch);
-            }
-            bool live = true;
-            foreach (Channel ch in chans)
-            {
-                Channel c = ch;
-                Thread t = new Thread(delegate()
-                {
-                    byte[] buf = new byte[256];
-                    while (live)
-                    {
-                        uint got = 0;
-                        try
-                        {
-                            if (!ReadFile(c.Read, buf, (uint)buf.Length, out got, IntPtr.Zero))
-                            {
-                                Log("read failed " + c.Label + " err=" + Marshal.GetLastWin32Error());
-                                break;
-                            }
-                        }
-                        catch { break; }
-                        if (got < 2) continue;
-                        byte[] rep = new byte[got];
-                        Array.Copy(buf, rep, got);
-                        Log(DateTime.Now.ToString("HH:mm:ss.fff") + "  RX [" + c.Label + "] len=" +
-                            got.ToString().PadLeft(3) + "  " + Hex(rep, (int)got));
-                    }
-                });
-                t.IsBackground = true;
-                t.Start();
-            }
-            DateTime lend = DateTime.Now.AddSeconds(seconds);
-            while (DateTime.Now < lend) Thread.Sleep(200);
-            live = false;
+            foreach (Channel c in chans) { try { c.Read.Close(); } catch { } }
             Log("== listen end ==");
             return 0;
         }
