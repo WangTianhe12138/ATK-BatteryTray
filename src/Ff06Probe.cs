@@ -118,6 +118,19 @@ static class Ff06Probe
         // 这些"已知明文"是反推 0xFF06 帧格式最好的素材。
         if (mode == "listen")
         {
+            // 先等设备出现（接收器/鼠标可能被拔插），最多等 waitSec 秒
+            int waitSec = args.Length > 2 ? int.Parse(args[2]) : 600;
+            DateTime waitEnd = DateTime.Now.AddSeconds(waitSec);
+            while (DateTime.Now < waitEnd)
+            {
+                bool has = false;
+                foreach (AtkDeviceInfo d in AtkDongle.EnumerateAll())
+                    if (d.InLen > 0 && (d.UsagePage == 0xFF02 || d.UsagePage == 0xFF03 || d.UsagePage == 0xFF05))
+                    { has = true; break; }
+                if (has) { Log("检测到 ATK 通道，开始监听"); break; }
+                Thread.Sleep(2000);
+            }
+
             List<Channel> chans = new List<Channel>();
             foreach (AtkDeviceInfo d in devices)
             {

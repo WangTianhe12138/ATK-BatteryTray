@@ -62,6 +62,11 @@ static class UsbDescDump
     const uint IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION = 0x002E4380;
     const byte USB_DESCRIPTOR_TYPE_CONFIGURATION = 2;
 
+    // IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION 的请求头：
+    // ULONG ConnectionId; UCHAR DescriptorType; UCHAR Index; USHORT LanguageId; USHORT BufferLength;
+    // 默认对齐下 sizeof = 12，描述符数据从偏移 12 开始。
+    const int REQ_HDR = 12;
+
     const uint GENERIC_READ = 0x80000000;
     const uint GENERIC_WRITE = 0x40000000;
     const uint FILE_SHARE_READ = 0x1;
@@ -122,7 +127,127 @@ static class UsbDescDump
             Log("=== USB node: " + path);
             DumpUsb(path);
         }
+
+        // 设备节点自身拿不到配置描述符（WinUSB 只对非 HID 设备可用），
+        // 改走 **Hub 侧**：打开每个 USB Hub 的节点，用
+        // IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION + 连接号（= 端口号，1 起）
+        // 去取挂在它上面的设备的配置描述符。
+        Log("=== hub 侧尝试 ===");
+        DumpViaHub();
+
         Log("== done ==");
+        return 0;
+    }
+
+    /// <summary>枚举系统上的 USB Hub，逐个端口号找我们的设备</summary>
+    static void DumpViaHub()
+    {
+        List<string> hubs = new List<string>();
+        try
+        {
+            string root = @"SYSTEM\CurrentControlSet\Enum\USB";
+            Microsoft.Win32.RegistryKey rootKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(root);
+            if (rootKey != null)
+            {
+                foreach (string devKey in rootKey.GetSubKeyNames())
+                {
+                    Microsoft.Win32.RegistryKey dk = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(root + "\\" + devKey);
+                    if (dk == null) continue;
+                    foreach (string inst in dk.GetSubKeyNames()) hubs.Add("USB\\" + devKey + "\\" + inst);
+                    dk.Close();
+                }
+                rootKey.Close();
+            }
+        }
+        catch (Exception e) { Log("hub 枚举失败: " + e.Message); return; }
+
+        foreach (string id in hubs)
+        {
+            // 多种路径写法：root hub 注册在 USB\ROOT_HUB30\ 下，不是 VID&PID 键，
+            // 而且 USB 驱动对路径是自行解析的，大小写敏感，所以多试几种。
+            List<string> paths = new List<string>();
+            string raw = id.Replace('\\', '#');
+            string low = raw.ToLowerInvariant();
+            paths.Add("\\\\?\\" + low + "#{a5dcbf10-6530-11d2-901f-00c04fb951ed}");
+            paths.Add("\\\\?\\" + raw + "#{a5dcbf10-6530-11d2-901f-00c04fb951ed}");
+            paths.Add("\\\\?\\" + low);
+            paths.Add("\\\\?\\" + raw);
+            paths.Add("\\\\.\\" + raw);
+            paths.Add("\\\\.\\" + low);
+
+            Microsoft.Win32.SafeHandles.SafeFileHandle h = null;
+            string usedPath = "";
+            foreach (string p in paths)
+            {
+                Microsoft.Win32.SafeHandles.SafeFileHandle hh = CreateFile(p, GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+                if (!hh.IsInvalid) { h = hh; usedPath = p; break; }
+            }
+            if (h == null) continue;
+            Log("  打开成功: " + id + "  path=" + usedPath);
+
+            // 端口号（连接号）对 hub 来说是 1 起；根 hub 上我们的设备在 3 号端口
+            uint ret = 0;
+            int opened = 0;
+            for (int conn = 1; conn <= 16; conn++)
+            {
+                byte[] buf = new byte[REQ_HDR + 8192];
+                BitConverter.GetBytes(conn).CopyTo(buf, 0);
+                buf[4] = USB_DESCRIPTOR_TYPE_CONFIGURATION;
+                buf[5] = 0;
+                BitConverter.GetBytes((ushort)0).CopyTo(buf, 6);
+                BitConverter.GetBytes((ushort)8192).CopyTo(buf, 8);
+                if (!DeviceIoControl(h, IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION, buf, (uint)REQ_HDR,
+                                     buf, (uint)buf.Length, out ret, IntPtr.Zero))
+                {
+                    if (opened == 0)
+                    {
+                        Log("  " + id + " conn=" + conn + " ioctl err=" + Marshal.GetLastWin32Error());
+                        opened = 1;
+                    }
+                    continue;
+                }
+                if (opened == 0) { Log("  " + id + " ioctl 成功 conn=" + conn + " ret=" + ret); opened = 1; }
+                if (ret < 32) continue;
+                int dlen = buf[REQ_HDR];
+                int dtype = buf[REQ_HDR + 1];
+                if (dlen != 9 || dtype != USB_DESCRIPTOR_TYPE_CONFIGURATION) continue;
+                // 配置描述符里找设备描述符，核对 VID/PID
+                int v = FindVidPid(buf, REQ_HDR, (int)ret);
+                Log("  候选 " + id + " conn=" + conn + " vid=0x" + v.ToString("x4") + " pid=0x" + pid.ToString("x4"));
+                if (v == 0x373B)
+                {
+                    Log("  >>> 命中 conn=" + conn + " vid=0x" + v.ToString("x4") + " pid=0x" + pid.ToString("x4"));
+                    ParseConfig(buf, REQ_HDR, (int)ret);
+                    h.Close();
+                    return;
+                }
+            }
+            h.Close();
+        }
+        Log("  hub 侧未命中");
+    }
+
+    static int pid = 0;
+
+    /// <summary>在配置描述符里找到设备描述符，取出 VID/PID</summary>
+    static int FindVidPid(byte[] buf, int off, int len)
+    {
+        pid = 0;
+        int i = off;
+        int end = off + len;
+        while (i + 2 <= end)
+        {
+            int bLength = buf[i];
+            int bType = buf[i + 1];
+            if (bLength < 2) break;
+            if (bType == 0x01 && bLength >= 18)   // device descriptor
+            {
+                pid = BitConverter.ToUInt16(buf, i + 8);
+                return BitConverter.ToUInt16(buf, i + 6);
+            }
+            i += bLength;
+        }
         return 0;
     }
 

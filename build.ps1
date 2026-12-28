@@ -82,6 +82,12 @@ Write-Host 'Building UsbDescDump.exe (HID report descriptor dumper) ...' -Foregr
     "$src\UsbDescDump.cs"
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 
+Write-Host 'Building ChannelSweep.exe (FF04/FF06 channel brute-force) ...' -ForegroundColor Cyan
+& $csc /nologo /codepage:65001 /platform:x64 `
+    /out:"$build\ChannelSweep.exe" `
+    "$src\AtkDongle.cs" "$src\AtkModels.cs" "$src\ChannelSweep.cs"
+if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+
 Write-Host 'Building IconPreview.exe ...' -ForegroundColor Cyan
 & $csc /nologo /codepage:65001 /platform:x64 `
     /out:"$build\IconPreview.exe" `

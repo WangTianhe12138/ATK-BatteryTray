@@ -723,6 +723,51 @@ derived = 充电中 && 走本体通道      // 不再看电压是否饱和
 | 4176mV | 100% | 真值（满电，2.4G 通道） |
 | 4197mV | 100% | 本体通道（虚高） |
 
+### 4.15 0xFF06 协议逆向：2026-12-28 的进展与已排除项
+
+**① 厂商侧彻底搜遍，0xFF06 零命中**
+- `F:\workspace\_atk_reverse` 全部 42 个 JS：`65286`(0xFF06) 出现 **0 次**，
+  字符串 `ff06` 也是 0 次；对照 `65285`(0xFF05) 出现 154 次。
+- 本机装过 **ATK V HUB 2.3.75**（`%APPDATA%\ATK-V-HUB\config.json` 记着版本号），
+  安装目录 `%LOCALAPPDATA%\Programs\ATK V HUB` 已空（只剩数据目录），
+  Electron 缓存里也搜不到 65286；升级器里躺着 `atk-v-device-2.3.40.exe`（274MB）。
+⇒ **厂商最新前端也没有 0xFF06 的实现**，这条协议只能自己逆。
+
+**② 6400 帧爆破，设备一次没回**
+工具：`src/ChannelSweep.cs`（`ff04` / `ff06` / `cc` 三种模式）。
+
+| 手段 | 规模 | 结果 |
+|---|---|---|
+| 0xFF06 帧布局 × 命令值 | 21 布局 × 256 = **5376 帧** | 0 应答 |
+| 0xFF06 cmdCode 穷举 | 256 cmdCode × 2 commandId × 2 校验和 = 1024 帧 | 0 应答 |
+| 0xFF04 feature report | report id 0..20 × 长度 1..20 | HidD_Set/GetFeature 全部失败 |
+
+21 种布局覆盖：Compx 风格（校验和在 [15] 与在 [47]）、H 帧风格（cmdCode 113/114/115）、
+校验和含/不含 Report ID(9)、只按声明长度算、命令在 [0] 或 [5] 等。
+
+**同时用 Compx(0xFF02) 通道每 16 帧探活一次：alive=336 / dead=0**
+⇒ 设备全程醒着，**沉默不是因为休眠**，是帧格式不对（或该通道根本不是"单帧命令"通道）。
+
+**③ 报告描述符没拿到**（Windows 上的三重障碍）
+- `hid.dll` 里**没有** `HidD_GetReportDescriptor`（实测"找不到入口点"）；
+- WinUSB 也不行：设备绑的是 hidclass，`WinUsb_Initialize` 返回 ERROR_INVALID_HANDLE(6)；
+- 设备节点上的 `IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION` 返回 0 字节；
+- 改走 Hub 侧：拓扑已查清 —— 鼠标在 **Hub_#0001 的 3 号端口**
+  （`LocationInformation = Port_#0003.Hub_#0001`），但 root hub 注册在
+  `USB\ROOT_HUB30\` 键下（不是 VID&PID 键），路径拼法仍未试对。
+
+**④ 唯一还有真实概率的路：已知明文**
+厂商 JS 里写明 0xFF05 事件通道会推 **type=4 休眠 / type=5 唤醒**
+（`V1` 传输类里 `i.type===4||i.type===5` → 发 "sleep" 事件，cmdCode=115），
+而鼠标**自己会睡自己会醒** —— 只要监听接收器的 0xFF03/0xFF05 两条 8 字节事件通道，
+就能抓到固件自己发的帧。
+用厂商解析器（`Vs` cmdCode=115 / `qr`）对照这些"已知明文"，
+可以先确认字节序与校验和惯例，再把同样的惯例套到 0xFF06 的 48 字节帧上。
+
+**风险提示**：往一条用途未知的厂商私有通道灌上千帧随机数据，
+理论上可能触发未文档化模式（最坏情况是把鼠标弄进固件升级态，拔线重插可恢复）。
+实测至今鼠标工作正常、无异常枚举。
+
 ## 5. 目录结构
 
 ```
