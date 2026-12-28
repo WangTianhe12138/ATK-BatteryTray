@@ -768,6 +768,66 @@ derived = 充电中 && 走本体通道      // 不再看电压是否饱和
 理论上可能触发未文档化模式（最坏情况是把鼠标弄进固件升级态，拔线重插可恢复）。
 实测至今鼠标工作正常、无异常枚举。
 
+### 4.16 官方 Compx 协议对表 —— 0xFF06 的真相，以及"换线测试"有没有必要（2026-12-28）
+
+**结论先行：不用换线。0xFF06 不是遥测通道，厂商前端里根本没用它。**
+
+#### 怎么找到厂商源码
+本机装过 ATK V HUB，装载目录已被卸载清空，但升级器目录里留着完整安装包：
+`%LOCALAPPDATA%\atk-v-hub-updater\pending\atk-v-device-2.3.40.exe`（NSIS 封装）。
+用 7-Zip 解出 `$PLUGINSDIR\app-64.7z` → `resources\app.asar`（222 MB，14321 个文件），
+再用 Node 脚本按 asar 头部 JSON 索引把 `dist/index-df63b365.js`（33 MB 的前端 bundle）抽出来，
+在混淆压缩后的代码里直接读到了厂商的协议实现（类名没被改名，很好认）。
+
+#### 官方帧格式（与本项目实现逐字节一致）
+厂商的 `class Compx extends HidDevice5` 与 `class Battery extends ConfiguratorReport`：
+
+- 帧：`[0]=ReportID(8)` + 16 字节 Compx 帧
+  `[0]=commandId [1]=commandStatus [2..3]=eepromAddress [4]=dataValidLen [5..14]=data [15]=checkSum`
+- 校验和（官方 `ConfiguratorReport.toUint8Array()`）：
+  `checkSum = 85 - ((8 + sum(frame[0..14])) & 255)` —— 与本项目 `BuildFrame()` 写的是同一条公式
+- 电量帧（命令 4 `GetBatteryLevel`，官方 `Battery` 类，`baseOffset=5`）：
+  - `frame[5] = batteryLevel`（百分比）
+  - `frame[6] = batteryCharge`（充电标志，0=放电 1=充电）
+  - `frame[7..8] = batteryVoltage`（**大端** mV）
+- 命令号表（官方枚举）：1 `DownLoadData`、2 `DownLoadDriverStatus`、3 `GetWirelessMouseOnline`、
+  4 `GetBatteryLevel`、5/6 配对、7/8 EEPROM、9 `RestoreFactory`、10 `ReportMouseStatus`、
+  13 `EnterUSBUpgradeMode`、14/15 配置文件、16 `GetMouseCIDMID`、18 `GetMouseVersion`、
+  19 `DongleExitPair`、20..25 RGB/远距离模式/接收器灯、90/91 升级状态与升级错误
+- 厂商前端自己就是这么用的：`inCharge = !!o.batteryCharge; progress = o.batteryLevel` ——
+  也就是说"充电中百分比虚高"是**厂商自己的 App 也会显示**的行为，不是我们的解析错。
+  我们的托盘比厂商多走一步：充电中不采用该百分比，沿用充电前的真实读数。
+
+#### 0xFF06 到底是什么
+48 字节载荷的双向通道。厂商前端里唯一用到 48 字节帧的地方是**固件下载**：
+帧头 `0xB1 0xC0/0xC1 <len> <addr:4>` + 16 字节数据 + 32 字节数据，
+`dataDownLoad()` 每次 `slice(0,48)` 发一帧。0xFF06 的 Report ID=9、载荷 48 字节，
+与这条固件下载通道严丝合缝。**它是升级通道，不是电量/里程通道。**
+（所以之前 6400 帧爆破零应答是必然的：随机帧根本不符合 `0xB1 0xC0` 的帧头格式。）
+
+#### 累计里程 / 累计点击为什么拿不到
+厂商包里确实有 `MouseInfo` 类，含 `total_mileage`（厘米 + 米）、`total_clicks`（5 组 u32）、
+`mouse_battery_level`、`mouse_battery_charging`、`wireless_connected`。但它属于**另一套老协议**
+（63 字节缓冲、`baseOffset=3`、报告 ID 4/5、usagePage 0xFF02），只服务于 ATK 的老款鼠标
+（例如 WAIZOWL Duckbill 系列，PID 4738/4739）。
+本机这台 F1 PRO（PID 4116）走的是新的 Compx 家族，协议里**根本没有**里程/点击/剩余充电时间
+这类命令 —— 厂商自己的 App 也拿不到这些数据。
+
+#### 结论
+- 「拔线换接收器、抓 0xFF03/0xFF05 休眠唤醒明文来反推 0xFF06」这个实验**没有必要**：
+  协议已经从厂商源码拿到，不需要任何物理换线；而且目标通道 0xFF06 已证明是升级通道。
+- 「1.2 主线：靠 0xFF06 拿官方充电状态 / 剩余充电时间 / 累计里程与点击」**作废**：
+  充电状态在 Compx 里只有 `batteryCharge` 这一个布尔位（已在用），剩余充电时间与里程点击
+  厂商协议压根没有，任何工具都拿不到 —— 不再是本项目的逆向缺口。
+- 0xFF06 这条线**结案**：不再做爆破，不再做换线实验。
+
+#### 顺带做的加固（2026-12-28 已编译部署并验证）
+- 收到的每一帧都用官方公式校验校验和，不过就丢弃该读数并记日志
+  （`AtkDongle.VerifyChecksum`）—— 之前只信 `commandStatus==0`，
+  链路上被破坏的帧会被当成正常数据用。
+- 连接时读一次固件版本（命令 18），显示在托盘状态行里（本机读到的版本：2.17）。
+
+
 ## 5. 目录结构
 
 ```
@@ -834,11 +894,14 @@ F:\workspace\atk-tray\
 - [x] **探明 0xFF06 的物理参数**：Report ID = 9、载荷 48 字节；厂商前端完全没用这条通道，
       且厂商那套 63 字节 H 帧在 48 字节载荷下设备不认，见 4.13
 - [ ] （1.2 候选）给 cmd16 补一个"迟到回包"分支，把日志里的"未匹配回帧"噪音消掉
-- [ ] （1.2 候选）实现鼠标本体的 49 字节新协议通道（0xFF06），
-      拿官方充电状态、剩余充电时间、累计里程与点击，见 4.13
-- [ ] （可选）实现 N 枚举的 `GetBatteryChargingStatus=15`（63 字节 `H` 帧传输层），
-      可拿到官方语义的正向充电标志，还能额外拿到"剩余充电时间"。
-- [ ] （可选）实现 H 帧的 `GetMouseInfo`：一次拿到 cid/mid + 电池 + **累计里程/累计点击**，
-      见 4.10 末段
+- [x] ~~实现鼠标本体的 49 字节新协议通道（0xFF06）~~ —— **结案**：0xFF06 是厂商的**固件下载通道**
+      （48 字节载荷，帧头 `0xB1 0xC0/0xC1`），不是电量/里程通道；官方 Compx 协议已与厂商源码对表完成，
+      "换线抓明文"这个实验不再需要，见 4.16。
+- [x] ~~实现 N 枚举的 `GetBatteryChargingStatus=15`（63 字节 `H` 帧传输层）~~ —— **作废**：
+      官方 Compx 里充电状态就是电量帧的 `frame[6]`（`batteryCharge`），本项目早已在用；
+      "剩余充电时间"厂商协议里根本不存在，见 4.16。
+- [x] ~~实现 H 帧的 `GetMouseInfo`：一次拿到 cid/mid + 电池 + **累计里程/累计点击**~~ —— **作废**：
+      `MouseInfo` 属老协议家族（63 字节帧、报告 ID 4/5），只服务 ATK 老款鼠标（如 Duckbill PID 4738/4739）；
+      本机 F1 PRO（PID 4116）走 Compx 家族，协议里没有里程/点击命令，厂商 App 同样没有，见 4.16。
 - [ ] （可选）给"疑似充电中"加更强的设备归属判定（对比失败节点与 ATK 设备的 USB 端口位置），
       降低 `VID_0000&PID_0002` 非 ATK 专属带来的误报。

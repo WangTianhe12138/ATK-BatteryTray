@@ -1,15 +1,23 @@
 // AtkDongle.cs —— ATK / Compx 2.4G 接收器协议实现 (Windows 原生 HID, 无第三方依赖)
 //
-// 协议要点 (逆向自 ATK HUB v3 前端):
+// 协议要点 (2026-12-28 起与厂商官方前端源码逐字节核对通过, 见 NOTES.md 4.16):
+//   官方出处: ATK V HUB 2.3.40 (atk-v-device-2.3.40.exe) 的 Electron 前端
+//             resources/app.asar -> dist/index-*.js 里的 Compx 控制器与 Battery 帧类。
 //   * 设备: VID_373B (ATK/Compx) 复合设备, 其中 MI_01&COL05 集合 (usagePage=0xFF02 usage=0x0002)
 //     是厂商命令通道: InputReport=17 / OutputReport=17 字节。
 //   * 帧格式: [0]=ReportID(8) + 16 字节 Compx 帧
 //       Compx 帧: [0]=命令号 [1]=命令状态 [2..3]=地址 [4]=数据长度 [5..14]=数据 [15]=校验和
 //       校验和   : checksum = 85 - ((8 + sum(frame[0..14])) & 255)   (8 = ReportID)
-//   * 鼠标电量: 命令 4 (GetBatteryLevel) -> frame[5]=电量等级, frame[6]=百分比,
-//                frame[7..8]=电池电压(mV, 小端)
+//       —— 与官方 ConfiguratorReport.toUint8Array() 的算法完全一致
+//   * 鼠标电量: 命令 4 (GetBatteryLevel) -> 官方 Battery 类字段:
+//                frame[5]=batteryLevel(百分比) frame[6]=batteryCharge(充电标志, 0=放电 1=充电)
+//                frame[7..8]=batteryVoltage(大端 mV)
 //   * 鼠标在线: 命令 3 (GetWirelessMouseOnline) -> frame[5]=鼠标在线状态, [6..8]=RF id
 //   * 鼠标版本: 命令 18 (GetMouseVersion) -> frame[5..6]=版本号
+//   * 鼠标型号: 命令 16 (GetMouseCIDMID) -> frame[5]=cid frame[6]=mid
+//   * 官方命令号表 (其余): 1=DownLoadData 2=DownLoadDriverStatus 5/6=配对 7/8=EEPROM
+//     9=恢复出厂 13=进入USB升级模式 14/15=配置文件 20..25=RGB/远距离模式/接收器灯
+//     90=升级错误状态 91=升级状态
 
 using System;
 using System.Collections.Generic;
@@ -642,6 +650,18 @@ namespace AtkTray
             if (h != null) h(s);
         }
 
+        int _badSumCount;
+
+        /// <summary>校验和不对的帧：数据不可信，只记前几条避免刷屏</summary>
+        void NoteBadChecksum(byte[] frame)
+        {
+            _badSumCount++;
+            if (_badSumCount <= 5)
+                WriteLog("帧校验和错误（该读数不可信，已丢弃）: cmd=" +
+                         (frame != null && frame.Length > 0 ? frame[0].ToString() : "?") +
+                         " " + Hex(frame) + "  累计=" + _badSumCount);
+        }
+
         /// <summary>发送一条 Compx 命令并等待回帧</summary>
         /// <remarks>
         /// 鼠标休眠时接收器不会立刻回应电量类命令（需要先通过 2.4G 唤醒鼠标），
@@ -714,6 +734,24 @@ namespace AtkTray
             return f;
         }
 
+        /// <summary>按官方公式计算 16 字节 Compx 帧的校验和（官方: ConfiguratorReport.toUint8Array）</summary>
+        public static byte CalcChecksum(byte[] frame)
+        {
+            int sum = COMPX_REPORT_ID;
+            for (int i = 0; i < FRAME_SIZE - 1; i++) sum += frame[i];
+            return (byte)(85 - (sum & 255));
+        }
+
+        /// <summary>
+        /// 校验收到的帧。官方算法已知（checksum = 85 - ((8 + sum(frame[0..14])) & 255)），
+        /// 校验不过说明这一帧在链路上被破坏或不是本协议帧，数据不可信。
+        /// </summary>
+        public static bool VerifyChecksum(byte[] frame)
+        {
+            if (frame == null || frame.Length < FRAME_SIZE) return false;
+            return frame[FRAME_SIZE - 1] == CalcChecksum(frame);
+        }
+
         /// <summary>查询电池信息</summary>
         public BatteryInfo GetBattery()
         {
@@ -726,7 +764,9 @@ namespace AtkTray
                 if (r == null) return info;
             }
             info.Raw = Hex(r);
-            info.Ok = r[1] == 0;                       // commandStatus == 0 表示成功
+            bool badSum = !VerifyChecksum(r);
+            if (badSum) NoteBadChecksum(r);
+            info.Ok = r[1] == 0 && !badSum;             // commandStatus == 0 表示成功；校验和必须正确
             // 帧结构: [0]=命令 [1]=状态 [2..3]=地址 [4]=有效数据长度 [5]=数据区...
             // 官方 Compx 映射 (Bi 类): batteryLevel=frame[5], batteryCharge=frame[6], 电压=frame[7..8]
             // chargingStatus 在官方前端叫 batteryCharge，取值同 Bs={discharging:0, charging:1}
@@ -767,12 +807,14 @@ namespace AtkTray
             return GetBattery();
         }
 
-        static BatteryInfo ParseBattery(byte[] r)
+        BatteryInfo ParseBattery(byte[] r)
         {
             BatteryInfo info = new BatteryInfo();
             if (r == null || r.Length < 9) return info;
             info.Raw = Hex(r);
-            info.Ok = r[1] == 0;
+            bool badSum = !VerifyChecksum(r);
+            if (badSum) NoteBadChecksum(r);
+            info.Ok = r[1] == 0 && !badSum;
             info.Percent = r[5];
             info.Charging = r[6] != 0;
             info.VoltageMv = (r[7] << 8) | r[8];
@@ -787,6 +829,7 @@ namespace AtkTray
             status = 0; rfId = "";
             byte[] r = Command(CMD_GET_WIRELESS_MOUSE_ONLINE, 1500);
             if (r == null) return false;
+            if (!VerifyChecksum(r)) { NoteBadChecksum(r); return false; }
             status = r[5];
             rfId = r[6].ToString("x2") + r[7].ToString("x2") + r[8].ToString("x2");
             return true;
@@ -797,6 +840,7 @@ namespace AtkTray
         {
             byte[] r = Command(CMD_GET_MOUSE_VERSION, 1500);
             if (r == null) return "";
+            if (!VerifyChecksum(r)) { NoteBadChecksum(r); return ""; }
             return r[5].ToString("x") + "." + r[6].ToString("x2");
         }
 
@@ -806,6 +850,7 @@ namespace AtkTray
             cid = 0; mid = 0;
             byte[] r = Command(CMD_GET_MOUSE_CID_MID, 1500);
             if (r == null) return "";
+            if (!VerifyChecksum(r)) { NoteBadChecksum(r); return ""; }
             cid = r[5];
             mid = r[6];
             return AtkModels.Resolve(cid, mid);

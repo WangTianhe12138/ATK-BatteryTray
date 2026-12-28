@@ -158,6 +158,7 @@ namespace AtkTray
         bool _online;
         bool _lowNotified;
         string _modelName = "";
+        string _fwVersion = "";      // 鼠标固件版本（命令 18，连接时查一次）
         string _devicesSig = "";
         BatteryInfo _pushedBattery;
         int _pushedOnline = -1;   // -1=无推送, 0=离线, 1=在线
@@ -315,6 +316,9 @@ namespace AtkTray
                             _devicesSig = AtkDongle.DevicesSignature();
                             Log.Write("已连接" + (_dongle.IsDongle ? "2.4G 接收器" : "鼠标本体(USB-C 直连)") +
                                      ": " + _dongle.Device.Product);
+                            // 固件版本：连上时查一次（命令 18），之后复用
+                            _fwVersion = _dongle.GetMouseVersion();
+                            if (_fwVersion.Length > 0) Log.Write("鼠标固件版本: " + _fwVersion);
                             if (!_wasConnected)
                             {
                                 Log.Write("设备状态: 未连接 -> 已连接");
@@ -380,6 +384,8 @@ namespace AtkTray
                             {
                                 _dongle.Log += delegate(string s) { Log.Write(s); };
                                 Log.Write("重连成功: " + (_dongle.IsDongle ? "2.4G 接收器" : "鼠标本体(USB-C 直连)"));
+                                _fwVersion = _dongle.GetMouseVersion();
+                                if (_fwVersion.Length > 0) Log.Write("鼠标固件版本: " + _fwVersion);
                                 res.Direct = _dongle.IsDirectMouse;
                                 res.IsDongle = _dongle.IsDongle;
                                 res.Battery = _dongle.GetBatteryCached();
@@ -587,7 +593,8 @@ namespace AtkTray
                 {
                     _tray.Text = Truncate(name + ": " + _lastKnownPercent + "%" + (_charging ? " 充电中" : ""), 63);
                     _statusItem.Text = "状态：" + name + " · " + _lastKnownPercent + "%" +
-                                       (_charging ? " · 充电中" : "") + " · 鼠标在线";
+                                       (_charging ? " · 充电中" : "") + " · 鼠标在线" +
+                                       (_fwVersion.Length > 0 ? " · 固件 " + _fwVersion : "");
                 }
             }
             catch (Exception e) { Log.Write("在线状态刷新失败: " + e.Message); }
@@ -797,6 +804,7 @@ namespace AtkTray
                 else if (chargingByUsb) detail += " · USB-C 供电已接入";
                 else if (!online) detail += " · 鼠标离线";
                 if (dataStale) detail += " · 数据来自 " + ((int)ageMin) + " 分钟前";
+                if (_fwVersion.Length > 0) detail += " · 固件 " + _fwVersion;
                 _statusItem.Text = "状态：" + detail;
 
                 if (Settings.NotifyLow && !_charging && _percent <= Settings.LowThreshold && _percent > 0 && !_lowNotified)
